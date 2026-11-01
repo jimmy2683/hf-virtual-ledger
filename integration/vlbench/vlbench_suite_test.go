@@ -1,0 +1,57 @@
+/*
+Copyright the Hyperledger Fabric contributors. All rights reserved.
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package vlbench
+
+import (
+	"encoding/json/v2"
+	"testing"
+
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
+	"github.com/hyperledger/fabric/integration"
+	"github.com/hyperledger/fabric/integration/nwo"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+func TestVLBench(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Virtual Ledger Benchmark Suite")
+}
+
+var (
+	buildServer *nwo.BuildServer
+	components  *nwo.Components
+)
+
+var _ = SynchronizedBeforeSuite(func() []byte {
+	buildServer = nwo.NewBuildServer()
+	buildServer.Serve()
+
+	components = buildServer.Components()
+	payload, err := json.Marshal(components)
+	Expect(err).NotTo(HaveOccurred())
+
+	return payload
+}, func(payload []byte) {
+	err := json.Unmarshal(payload, &components)
+	Expect(err).NotTo(HaveOccurred())
+
+	flogging.SetWriter(GinkgoWriter)
+})
+
+var _ = SynchronizedAfterSuite(func() {
+}, func() {
+	buildServer.Shutdown()
+})
+
+// benchBasePort is outside the ranges of integration/ports.go, so that this suite
+// also runs unchanged on an upstream checkout
+const benchBasePort integration.TestPortRange = 30000
+
+func StartPort() int {
+	return benchBasePort.StartPortForNode()
+}

@@ -1,0 +1,205 @@
+/*
+Copyright the Hyperledger Fabric contributors. All rights reserved.
+
+SPDX-License-Identifier: Apache-2.0
+*/
+
+syntax = "proto3";
+
+option go_package = "github.com/hyperledger/fabric/internal/peer/shardlog/shardlogpb";
+
+package shardlogpb;
+
+// Virtual Ledger shard log. One sequencer orders the reservations of a shard
+// (a chaincode on a channel); endorsers replicate the log and read uncommitted
+// writes from it. Fabric messages are carried as bytes so that this file
+// compiles on its own.
+
+// Position identifies an entry of a shard log. A sequencer restart starts a new
+// epoch, in which indices start again from 1.
+message Position {
+  fixed64 epoch = 1;
+  uint64 index = 2;
+}
+
+message CurrentIndexRequest {
+  string channel = 1;
+  string shard = 2;
+  // marshaled peer.SignedProposal of the transaction about to be endorsed
+  bytes signed_proposal = 3;
+}
+
+message CurrentIndexResponse {
+  Position position = 1;
+}
+
+message ReserveRequest {
+  string channel = 1;
+  string shard = 2;
+  // the position the transaction was simulated at
+  Position snapshot = 3;
+  // marshaled peer.SignedProposal
+  bytes signed_proposal = 4;
+  // marshaled peer.ProposalResponse from an endorser of the shard
+  bytes proposal_response = 5;
+}
+
+message ReserveResponse {
+  Position position = 1;
+}
+
+message ConfirmRequest {
+  string channel = 1;
+  string shard = 2;
+  // marshaled common.Envelope: the client-signed transaction of a reservation
+  bytes envelope = 3;
+}
+
+message ConfirmResponse {}
+
+message SubscribeRequest {
+  // marshaled common.Envelope signed by the subscriber, whose payload data is a
+  // marshaled SubscribeInfo
+  bytes envelope = 1;
+}
+
+message SubscribeInfo {
+  string channel = 1;
+  string shard = 2;
+  // the epoch the subscriber has; entries are sent from from_index when it is the
+  // current epoch, otherwise from index 1 of the current epoch
+  fixed64 epoch = 3;
+  uint64 from_index = 4;
+}
+
+message Write {
+  string namespace = 1;
+  string key = 2;
+  bytes value = 3;
+  bool is_delete = 4;
+}
+
+// Reserve makes a transaction's writes visible to later views
+message Reserve {
+  string tx_id = 1;
+  repeated Write writes = 2;
+}
+
+// Drop withdraws reserved transactions' writes from later views: the
+// transactions, and the transactions that read from them, will not commit
+message Drop {
+  repeated string tx_ids = 1;
+}
+
+// Commit withdraws reserved transactions' writes from later views because they
+// committed in block block_number: later views read them from the ledger, once
+// the local ledger has that block
+message Commit {
+  uint64 block_number = 1;
+  repeated string tx_ids = 2;
+}
+
+// Horizon refuses views at indices below index from now on: what only such views
+// could see may be forgotten
+message Horizon {
+  uint64 index = 1;
+}
+
+// Snapshot replaces everything up to its position, for a subscriber that is
+// behind the sequencer's first retained entry. It holds what views at or after
+// horizon (the position's index + 1) can still see.
+message Snapshot {
+  uint64 horizon = 1;
+  // the ledger height views at the snapshot's position need
+  uint64 required_height = 2;
+  // the reservations before the snapshot that later views can still see, in
+  // index order, each with its original position
+  repeated LogEntry reserves = 3;
+}
+
+message LogEntry {
+  Position position = 1;
+  oneof kind {
+    Reserve reserve = 2;
+    Drop drop = 3;
+    Commit commit = 4;
+    Horizon horizon = 5;
+    Snapshot snapshot = 6;
+  }
+}
+
+service ShardLog {
+  rpc CurrentIndex(CurrentIndexRequest) returns (CurrentIndexResponse);
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  // Confirm submits a reserved transaction to the ordering service once its
+  // parents have been submitted, and returns when the orderer acknowledges it
+  rpc Confirm(ConfirmRequest) returns (ConfirmResponse);
+  rpc Subscribe(SubscribeRequest) returns (stream LogEntry);
+}
+
+// Shard leadership. The peers listed as candidates elect one leader per shard
+// with a lease (PaxosLease): a candidate leads while a majority of candidates
+// have accepted its lease. Every candidate is also an acceptor. A wrong leader
+// can only make transactions abort or fall back to stock Fabric: validity is
+// decided at commit time.
+
+// Ballot orders lease proposals: by counter, then by candidate index
+message Ballot {
+  uint64 counter = 1;
+  uint32 candidate = 2;
+}
+
+// LeaseMessage is one step of the lease protocol for a shard
+message LeaseMessage {
+  enum Phase {
+    PREPARE = 0;
+    PROPOSE = 1;
+  }
+  string channel = 1;
+  string shard = 2;
+  Phase phase = 3;
+  Ballot ballot = 4;
+  // the proposer's index in the candidate list; a PROPOSE asks for a lease
+  // held by this candidate
+  uint32 candidate = 5;
+  // PROPOSE: the length of the lease
+  uint64 duration_ms = 6;
+}
+
+message LeaseRequest {
+  // marshaled common.Envelope signed by the proposing candidate, whose payload
+  // data is a marshaled LeaseMessage
+  bytes envelope = 1;
+}
+
+// Lease is a lease an acceptor accepted and that has not expired by its clock
+message Lease {
+  uint32 holder = 1;
+  uint64 remaining_ms = 2;
+}
+
+message LeaseResponse {
+  bool ok = 1;
+  // the acceptor's highest promised ballot, so that a refused proposer can
+  // choose a higher one; absent while the acceptor waits after starting
+  Ballot promised = 2;
+  // PREPARE: the lease the acceptor accepted, if it has not expired
+  Lease lease = 3;
+}
+
+message LeaderRequest {
+  string channel = 1;
+  string shard = 2;
+}
+
+message LeaderResponse {
+  // the live lease this candidate knows of; absent if it knows of none
+  Lease lease = 1;
+}
+
+service ShardLease {
+  // Lease is one step of the lease protocol, between candidates
+  rpc Lease(LeaseRequest) returns (LeaseResponse);
+  // Leader tells gateways and replicas which candidate leads a shard
+  rpc Leader(LeaderRequest) returns (LeaderResponse);
+}
