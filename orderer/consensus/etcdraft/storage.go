@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
@@ -171,7 +172,19 @@ func createSnapshotter(logger *flogging.FabricLogger, snapDir string) (*snap.Sna
 	return snap.New(logger.Zap(), snapDir), nil
 }
 
+// FABRIC_ETCDRAFT_WAL_SEGMENT_MB, when set, is the size of the WAL's segment files
+// (etcd's default is 64 MB, each preallocated on disk): smaller segments let many
+// orderers share a machine with little free disk
+func init() {
+	if v := os.Getenv("FABRIC_ETCDRAFT_WAL_SEGMENT_MB"); v != "" {
+		if mb, err := strconv.Atoi(v); err == nil && mb > 0 {
+			wal.SegmentSizeBytes = int64(mb) * 1000 * 1000
+		}
+	}
+}
+
 func createOrReadWAL(lg *flogging.FabricLogger, walDir string, snapshot *raftpb.Snapshot) (w *wal.WAL, st *raftpb.HardState, ents []*raftpb.Entry, err error) {
+	lg.Infof("WAL segment size %d bytes", wal.SegmentSizeBytes)
 	if !wal.Exist(walDir) {
 		lg.Infof("No WAL data found, creating new WAL at path '%s'", walDir)
 		// TODO(jay_guo) add metadata to be persisted with wal once we need it.

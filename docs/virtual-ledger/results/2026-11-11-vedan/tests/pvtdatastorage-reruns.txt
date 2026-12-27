@@ -1,0 +1,8 @@
+core/ledger/pvtdatastorage re-runs on vedan (CPUs 14-27, 2026-11-11 ~04:50), after TestStoreFilterPurgedKeys failed in full.txt:
+go test -count=1 -run '^TestStoreFilterPurgedKeys$' x5, then the whole package once:
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	0.105s
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	0.157s
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	0.218s
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	0.170s
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	0.172s
+ok  	github.com/hyperledger/fabric/core/ledger/pvtdatastorage	13.567s

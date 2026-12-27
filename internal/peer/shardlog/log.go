@@ -12,6 +12,7 @@ SPDX-License-Identifier: Apache-2.0
 package shardlog
 
 import (
+	"bytes"
 	"cmp"
 	"slices"
 	"sync"
@@ -27,9 +28,29 @@ import (
 // in the log wrote: the transaction would fail validation at commit time
 var ErrConflict = errors.New("a key read by the transaction was reserved by a later transaction")
 
+// ConflictError is an ErrConflict that tells the index of the latest conflicting
+// reservation: a transaction endorsed again at or after it no longer conflicts
+// with it
+type ConflictError struct {
+	Index uint64
+}
+
+func (e *ConflictError) Error() string        { return ErrConflict.Error() }
+func (e *ConflictError) Is(target error) bool { return target == ErrConflict }
+
 // ErrParentDropped is returned when a reservation read from a transaction that was
 // dropped: the transaction would fail validation at commit time
 var ErrParentDropped = errors.New("the transaction read from a transaction that will not commit")
+
+// ParentDroppedError is an ErrParentDropped that tells the index of the drop
+// entry: a transaction endorsed again at or after it no longer reads the dropped
+// transaction's writes
+type ParentDroppedError struct {
+	Index uint64
+}
+
+func (e *ParentDroppedError) Error() string        { return ErrParentDropped.Error() }
+func (e *ParentDroppedError) Is(target error) bool { return target == ErrParentDropped }
 
 // ErrEpoch is returned when a position refers to another epoch of the log
 var ErrEpoch = errors.New("position is from another epoch of the shard log")
@@ -48,6 +69,10 @@ var ErrNotLeader = errors.New("this peer does not lead the shard")
 // reservations as it may hold
 var ErrTooManyReservations = errors.New("the shard log holds too many unresolved reservations")
 
+// ErrLogFull is returned when a reservation would take a shard log above the
+// bytes it may retain
+var ErrLogFull = errors.New("the shard log holds as many bytes as it may retain")
+
 // shardLog is the sequencer's log of one shard in one epoch. entries[i] has
 // index base+i. The log lives in memory; a sequencer restart starts a new epoch.
 type shardLog struct {
@@ -61,6 +86,8 @@ type shardLog struct {
 	done      chan struct{}                // closed when this peer stops serving the log
 	closeOnce sync.Once                    // closes done
 	maxLive   int                          // bound on len(pending); zero means none
+	maxBytes  int64                        // bound on retained; zero means none
+	retained  int64                        // bytes held by reservation entries and reservation states
 
 	// Views below the horizon are refused, so what only they could see is
 	// forgotten: entries before base (which equals the horizon once it is set)
@@ -71,6 +98,19 @@ type shardLog struct {
 	baseHeight     uint64                 // the ledger height views at base-1 need
 	lastNonHorizon uint64                 // index of the last entry that is not a horizon
 	samples        []tailSample           // the tail over time, to find the tail as of a retention ago
+
+	// Raft mode: the members apply the same commands to their own logs
+	raft      *raftShard // the group whose leader proposes this log's changes; nil in the other modes
+	nextBlock uint64     // the first block whose outcomes are not yet resolved
+}
+
+// matchesCreator reports whether creator made reservation r: Raft-mode logs keep
+// only the creator's hash
+func (l *shardLog) matchesCreator(r *reservationState, creator []byte) bool {
+	if l.raft != nil {
+		return bytes.Equal(r.creator, creatorHash(creator))
+	}
+	return bytes.Equal(r.creator, creator)
 }
 
 // tailSample is the index of the last entry at a time
@@ -99,6 +139,7 @@ type reservationState struct {
 
 	// guarded by the shard log's mutex
 	outcome    outcome
+	inherited  bool      // Raft mode: reserved under an earlier leader; its submission is not known here
 	resolvedAt uint64    // index of the entry that dropped or committed it
 	children   []string  // pending reservations that read from this one, when they were reserved
 	ackedAt    time.Time // when the ordering service acknowledged the broadcast
@@ -108,6 +149,47 @@ type reservationState struct {
 	once      sync.Once
 	submitted chan struct{} // closed when the broadcast is acknowledged or has failed
 	err       error         // the broadcast result, set before submitted is closed
+
+	resolved chan struct{} // closed, under the shard log's mutex, once committed or dropped
+}
+
+// setOutcomeLocked records that the reservation was committed or dropped and
+// releases those waiting for its resolution; the shard log's mutex must be held
+func (r *reservationState) setOutcomeLocked(o outcome) {
+	r.outcome = o
+	select {
+	case <-r.resolved:
+	default:
+		close(r.resolved)
+	}
+}
+
+// writesBytes is what a reservation's writes hold
+func writesBytes(writes []*shardlogpb.Write) int64 {
+	var n int64
+	for _, w := range writes {
+		n += int64(len(w.GetNamespace()) + len(w.GetKey()) + len(w.GetValue()))
+	}
+	return n
+}
+
+// entryBytes is what a log entry holds, as counted against the log's byte bound:
+// the transaction ID and writes of a reservation; other entries are small
+func entryBytes(e *shardlogpb.LogEntry) int64 {
+	r := e.GetReserve()
+	if r == nil {
+		return 0
+	}
+	return int64(len(r.GetTxId())) + writesBytes(r.GetWrites())
+}
+
+// stateBytes is what a reservation's state holds besides its log entry
+func (r *reservationState) stateBytes() int64 {
+	n := int64(len(r.creator) + len(r.prpHash))
+	for _, p := range r.parents {
+		n += int64(len(p))
+	}
+	return n
 }
 
 // claim marks the reservation confirmed and reports whether this call did so
@@ -192,37 +274,14 @@ func (l *shardLog) position() *shardlogpb.Position {
 // reserved, if a reservation after snapshot wrote one of the keys it read, or if
 // it read from a reservation that was dropped.
 func (l *shardLog) reserve(snapshot *shardlogpb.Position, r *reservation, now time.Time) (*shardlogpb.Position, error) {
-	txID, readKeys, writes := r.txID, r.readKeys, r.writes
+	txID, writes := r.txID, r.writes
 	if txID == "" {
 		return nil, errors.New("reservation without transaction ID")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if snapshot.GetEpoch() != l.epoch && snapshot.GetIndex() != 0 {
-		return nil, ErrEpoch
-	}
-	if snapshot.GetIndex() > l.tailLocked() {
-		return nil, errors.Errorf("snapshot index %d is beyond the end of the log (%d)", snapshot.GetIndex(), l.tailLocked())
-	}
-	if snapshot.GetIndex() < l.horizon {
-		// the admission check below cannot see writes before the horizon
-		return nil, ErrBelowHorizon
-	}
-	if _, ok := l.reserved[txID]; ok {
-		return nil, ErrDuplicate
-	}
-	if l.maxLive > 0 && len(l.pending) >= l.maxLive {
-		return nil, ErrTooManyReservations
-	}
-	for _, k := range readKeys {
-		if l.lastWrite[k] > snapshot.GetIndex() {
-			return nil, ErrConflict
-		}
-	}
-	for _, p := range r.parents {
-		if parent := l.reserved[p]; parent != nil && parent.outcome == outcomeDropped {
-			return nil, ErrParentDropped
-		}
+	if err := l.admitLocked(snapshot, r); err != nil {
+		return nil, err
 	}
 	pos := l.appendLocked(func(e *shardlogpb.LogEntry) {
 		e.Kind = &shardlogpb.LogEntry_Reserve{Reserve: &shardlogpb.Reserve{TxId: txID, Writes: writes}}
@@ -238,6 +297,7 @@ func (l *shardLog) reserve(snapshot *shardlogpb.Position, r *reservation, now ti
 		parents:    r.parents,
 		reservedAt: now,
 		submitted:  make(chan struct{}),
+		resolved:   make(chan struct{}),
 	}
 	for _, p := range r.parents {
 		if parent := l.pending[p]; parent != nil {
@@ -246,7 +306,58 @@ func (l *shardLog) reserve(snapshot *shardlogpb.Position, r *reservation, now ti
 	}
 	l.reserved[txID] = rs
 	l.pending[txID] = rs
+	l.retained += entryBytes(l.entries[len(l.entries)-1]) + rs.stateBytes()
 	return pos, nil
+}
+
+// admitLocked is the admission check of reserve: it depends only on the log's
+// state, never on the clock, so that every Raft member decides alike
+func (l *shardLog) admitLocked(snapshot *shardlogpb.Position, r *reservation) error {
+	if l.epoch == 0 {
+		return status.Error(codes.Unavailable, "the shard log has no epoch yet")
+	}
+	if snapshot.GetEpoch() != l.epoch && snapshot.GetIndex() != 0 {
+		return ErrEpoch
+	}
+	if snapshot.GetIndex() > l.tailLocked() {
+		return errors.Errorf("snapshot index %d is beyond the end of the log (%d)", snapshot.GetIndex(), l.tailLocked())
+	}
+	if snapshot.GetIndex() < l.horizon {
+		// the admission check below cannot see writes before the horizon
+		return ErrBelowHorizon
+	}
+	if _, ok := l.reserved[r.txID]; ok {
+		return ErrDuplicate
+	}
+	if l.maxLive > 0 && len(l.pending) >= l.maxLive {
+		return ErrTooManyReservations
+	}
+	if l.maxBytes > 0 && l.retained+r.bytes() > l.maxBytes {
+		return ErrLogFull
+	}
+	var conflict uint64
+	for _, k := range r.readKeys {
+		if w := l.lastWrite[k]; w > snapshot.GetIndex() {
+			conflict = max(conflict, w)
+		}
+	}
+	if conflict > 0 {
+		return &ConflictError{Index: conflict}
+	}
+	for _, p := range r.parents {
+		if parent := l.reserved[p]; parent != nil && parent.outcome == outcomeDropped {
+			return &ParentDroppedError{Index: parent.resolvedAt}
+		}
+	}
+	return nil
+}
+
+// admissible runs the admission check without reserving: a Raft leader refuses
+// at once what would be refused when applied, instead of replicating it
+func (l *shardLog) admissible(snapshot *shardlogpb.Position, r *reservation) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.admitLocked(snapshot, r)
 }
 
 // lookup returns the reservation of txID, or nil
@@ -254,6 +365,13 @@ func (l *shardLog) lookup(txID string) *reservationState {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.reserved[txID]
+}
+
+// isInherited reports whether r was reserved under an earlier Raft leader
+func (l *shardLog) isInherited(r *reservationState) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return r.inherited
 }
 
 // outcomeOf returns what became of r so far
@@ -279,7 +397,7 @@ func (l *shardLog) dropLocked(roots []string) []string {
 		if r == nil {
 			continue // resolved, or reached twice
 		}
-		r.outcome = outcomeDropped
+		r.setOutcomeLocked(outcomeDropped)
 		delete(l.pending, r.txID)
 		ids = append(ids, r.txID)
 		queue = append(queue, r.children...)
@@ -327,7 +445,7 @@ func (l *shardLog) resolveBlock(block uint64, outcomes []txOutcome) (committed, 
 			invalid = append(invalid, o.txID)
 			continue
 		}
-		r.outcome = outcomeCommitted
+		r.setOutcomeLocked(outcomeCommitted)
 		r.children = nil
 		delete(l.pending, o.txID)
 		committed = append(committed, o.txID)
@@ -410,11 +528,19 @@ func (l *shardLog) setHorizonLocked(h uint64) {
 		r := l.reserved[e.GetReserve().GetTxId()]
 		return r != nil && r.index == e.GetPosition().GetIndex() && (r.outcome == outcomePending || r.resolvedAt >= h)
 	}
-	carried := slices.DeleteFunc(l.carried, func(e *shardlogpb.LogEntry) bool { return !visible(e) })
+	carried := slices.DeleteFunc(l.carried, func(e *shardlogpb.LogEntry) bool {
+		if visible(e) {
+			return false
+		}
+		l.retained -= entryBytes(e)
+		return true
+	})
 	for _, e := range l.entries[:h-l.base] {
 		switch {
 		case e.GetReserve() != nil && visible(e):
 			carried = append(carried, e)
+		case e.GetReserve() != nil:
+			l.retained -= entryBytes(e)
 		case e.GetCommit() != nil:
 			l.baseHeight = max(l.baseHeight, e.GetCommit().GetBlockNumber()+1)
 		}
@@ -424,6 +550,7 @@ func (l *shardLog) setHorizonLocked(h uint64) {
 	l.base = h
 	for id, r := range l.reserved {
 		if r.outcome != outcomePending && r.resolvedAt < h {
+			l.retained -= r.stateBytes()
 			delete(l.reserved, id)
 		}
 	}
@@ -466,9 +593,18 @@ func (l *shardLog) entriesFrom(from uint64) ([]*shardlogpb.LogEntry, <-chan stru
 	return entries, l.grown
 }
 
+// retainedBytes returns the bytes the log holds in reservation entries and
+// reservation states (bounded by peer.shardLog.maxRetainedBytes)
+func (l *shardLog) retainedBytes() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.retained
+}
+
 // logSize describes how much a shard log holds
 type logSize struct {
 	entries, carried, reserved, pending, lastWrite, samples int
+	bytes                                                   int64
 }
 
 func (l *shardLog) size() logSize {
@@ -477,5 +613,6 @@ func (l *shardLog) size() logSize {
 	return logSize{
 		entries: len(l.entries), carried: len(l.carried), reserved: len(l.reserved),
 		pending: len(l.pending), lastWrite: len(l.lastWrite), samples: len(l.samples),
+		bytes: l.retained,
 	}
 }

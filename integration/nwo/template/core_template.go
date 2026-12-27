@@ -13,9 +13,9 @@ logging:
 peer:
   id: {{ Peer.ID }}
   networkId: {{ .NetworkID }}
-  address: 127.0.0.1:{{ .PeerPort Peer "Listen" }}
+  address: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Listen" }}
   addressAutoDetect: true
-  listenAddress: 127.0.0.1:{{ .PeerPort Peer "Listen" }}
+  listenAddress: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Listen" }}
   chaincodeListenAddress: 0.0.0.0:{{ .PeerPort Peer "Chaincode" }}
   keepalive:
     minInterval: 60s
@@ -26,9 +26,9 @@ peer:
       interval: 60s
       timeout: 20s
   gossip:
-    bootstrap: 127.0.0.1:{{ .PeerPort Peer "Listen" }}
-    endpoint: 127.0.0.1:{{ .PeerPort Peer "Listen" }}
-    externalEndpoint: 127.0.0.1:{{ .PeerPort Peer "Listen" }}
+    bootstrap: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Listen" }}
+    endpoint: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Listen" }}
+    externalEndpoint: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Listen" }}
     useLeaderElection: false
     orgLeader: true
     membershipTrackerInterval: 5s
@@ -78,7 +78,7 @@ peer:
        blockBufferSize: 20
        maxRetries: 3
   events:
-    address: 127.0.0.1:{{ .PeerPort Peer "Events" }}
+    address: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Events" }}
     buffersize: 100
     timeout: 10ms
     timewindow: 15m
@@ -224,7 +224,7 @@ ledger:
     purgeInterval: 1
 
 operations:
-  listenAddress: 127.0.0.1:{{ .PeerPort Peer "Operations" }}
+  listenAddress: {{ .PeerHost Peer }}:{{ .PeerPort Peer "Operations" }}
   tls:
     enabled: {{ .TLSEnabled }}
     cert:

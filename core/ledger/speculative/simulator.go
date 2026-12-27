@@ -15,6 +15,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
 	commonledger "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/core/ledger"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
 )
@@ -74,10 +75,7 @@ func (s *Simulator) speculativeGet(key string) (value []byte, found bool, err er
 	if err != nil {
 		return nil, false, err
 	}
-	s.specReads[key] = &kvrwset.KVRead{
-		Key:  key,
-		Spec: &kvrwset.SpecRead{ProducerTxId: e.Producer, ValueHash: h},
-	}
+	s.specReads[key] = rwsetutil.NewSpecKVRead(key, e.Producer, h)
 	s.specValue[key] = e.Value
 	return append([]byte(nil), e.Value...), true, nil
 }
@@ -162,6 +160,22 @@ func (s *Simulator) ExecuteQueryWithPagination(namespace, query, bookmark string
 func (s *Simulator) GetStateMetadata(namespace, key string) (map[string][]byte, error) {
 	s.taintIf(namespace)
 	return s.TxSimulator.GetStateMetadata(namespace, key)
+}
+
+// SetStateMetadata implements ledger.TxSimulator. A metadata write in the
+// speculated namespace makes the transaction run without the overlay: the shard
+// log reserves value writes only, while commit would record the transaction as
+// the key's last writer and change its version, so readers of the key's earlier
+// producer would fail rules (a) and (b) (issue VL-24)
+func (s *Simulator) SetStateMetadata(namespace, key string, metadata map[string][]byte) error {
+	s.taintIf(namespace)
+	return s.TxSimulator.SetStateMetadata(namespace, key, metadata)
+}
+
+// DeleteStateMetadata implements ledger.TxSimulator, like SetStateMetadata
+func (s *Simulator) DeleteStateMetadata(namespace, key string) error {
+	s.taintIf(namespace)
+	return s.TxSimulator.DeleteStateMetadata(namespace, key)
 }
 
 // GetTxSimulationResults implements ledger.TxSimulator. It adds the speculative

@@ -1,0 +1,40 @@
+01:34:13 run e1-vanilla-c0-r1
+01:50:04 run e1-vl-c1-r1
+01:56:06 run e1-vl-c3-r1
+02:02:08 run e2-vanilla-c0-r1
+02:07:32 run e2-vl-c1-r1
+02:10:45 run e2-vl-c3-r1
+02:13:53 run e3-vanilla-c0-r1
+02:33:49 run e3-vl-c1-r1
+02:52:13 run e3-vl-c3-r1
+03:10:38 run e4-vanilla-c0-r1
+03:12:56 run e4-vl-c1-r1
+03:14:29 run e4-vl-c3-r1
+03:16:03 run e4-vl-c5-r1
+03:17:37 run e4-vl-c7-r1
+03:19:11 run e5-vanilla-c0-r1
+03:25:01 run e5-vl-c1-r1
+03:30:44 run e5-vl-c3-r1
+03:36:28 run e6-vanilla-r1
+03:41:06 run e6-vl-r1
+03:45:46 run e6-vl-leased-r1
+03:50:24 run e7-vanilla-r1
+03:52:21 run e7-vl-leased-r1
+03:54:18 run e8-vanilla-c0-d10ms-r1
+03:56:08 run e8-vl-c3-d10ms-r1
+03:57:10 run e8-vanilla-c0-d25ms-r1
+03:59:25 run e8-vl-c3-d25ms-r1
+04:00:38 run e8-vanilla-c0-d50ms-r1
+04:03:33 run e8-vl-c3-d50ms-r1
+04:05:13 run e9-vanilla-c0-r1
+04:10:02 run e9-vl-c3-r1
+04:12:13 run e10-vanilla-c0-r1
+04:17:12 run e10-vl-c3-r1
+04:18:51 run e11-vl-c3-r1
+04:24:54 run e12-vl-c3-r1
+04:29:53 run e13-vl-r1
+04:32:55 done; results in /home/cs23btech11023/workspace/results/2026-11-11-vedan
+04:34:19 profile vanilla exit=0
+04:35:43 profile vl exit=0
+04:37:06 profile vl-r0 exit=0
+04:37:06 lane 1 finished

@@ -1,0 +1,29 @@
+ok  	github.com/hyperledger/fabric/core/ledger/speculative	1.223s
+ok  	github.com/hyperledger/fabric/internal/peer/shardlog	90.544s
+?   	github.com/hyperledger/fabric/internal/peer/shardlog/shardlogpb	[no test files]
+ok  	github.com/hyperledger/fabric/core/endorser	1.918s
+?   	github.com/hyperledger/fabric/core/endorser/fake	[no test files]
+?   	github.com/hyperledger/fabric/core/endorser/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway	6.460s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/commit	1.551s
+?   	github.com/hyperledger/fabric/internal/pkg/gateway/commit/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/config	1.042s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/event	1.158s
+?   	github.com/hyperledger/fabric/internal/pkg/gateway/event/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/ledger	1.474s
+?   	github.com/hyperledger/fabric/internal/pkg/gateway/ledger/mocks	[no test files]
+?   	github.com/hyperledger/fabric/internal/pkg/gateway/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20	12.647s
+?   	github.com/hyperledger/fabric/core/committer/txvalidator/v20/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20/plugindispatcher	1.594s
+?   	github.com/hyperledger/fabric/core/committer/txvalidator/v20/plugindispatcher/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20/valinforetriever	1.709s
+?   	github.com/hyperledger/fabric/core/committer/txvalidator/v20/valinforetriever/mocks	[no test files]
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/validation	3.311s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil	2.874s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/tests	20.902s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger	23.459s
+ok  	github.com/hyperledger/fabric/common/capabilities	2.055s
+ok  	github.com/hyperledger/fabric/internal/peer/node	5.266s
+ok  	github.com/hyperledger/fabric/internal/vlload	3.971s
+?   	github.com/hyperledger/fabric/cmd/vlload	[no test files]

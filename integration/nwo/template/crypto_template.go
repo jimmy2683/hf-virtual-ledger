@@ -23,6 +23,9 @@ OrdererOrgs:{{ range .OrdererOrgs }}
     - localhost
     - 127.0.0.1
     - ::1
+    {{- if ne ($w.OrdererHost .) "127.0.0.1" }}
+    - {{ $w.OrdererHost . }}
+    {{- end }}
   {{- end }}
 {{- end }}
 
@@ -47,6 +50,9 @@ PeerOrgs:{{ range .PeerOrgs }}
     - localhost
     - 127.0.0.1
     - ::1
+    {{- if ne ($w.PeerHost .) "127.0.0.1" }}
+    - {{ $w.PeerHost . }}
+    {{- end }}
   {{- end }}
 {{- end }}
 {{- end }}
@@ -75,6 +81,9 @@ PeerOrgs:{{ range .PeerOrgs }}
     - localhost
     - 127.0.0.1
     - ::1
+    {{- if ne ($w.PeerHost .) "127.0.0.1" }}
+    - {{ $w.PeerHost . }}
+    {{- end }}
   {{- end }}
 {{- end }}
 {{ end }}

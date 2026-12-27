@@ -15,7 +15,7 @@ problems = []
 for path in sorted(glob.glob(os.path.join(d, "r*-*.json"))):
     cfg = os.path.basename(path).split("-", 1)[1].rsplit(".", 1)[0]
     for r in json.load(open(path)):
-        w = (r["workload"]["hot"], r["workload"]["clients"])
+        w = (r["workload"]["hot"], r["workload"]["clients"]) + ((r["workload"]["rate"],) if r["workload"].get("rate") else ())
         rows.setdefault((cfg, w), []).append(r)
         if not (r["balances_correct"] and r["sum_conserved"] and r["commit_hashes_equal"]):
             problems.append((path, w))

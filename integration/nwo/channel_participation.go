@@ -34,7 +34,7 @@ func Join(n *Network, o *Orderer, channel string, block *common.Block, expectedC
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	url := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels", protocol, n.OrdererPort(o, AdminPort))
+	url := fmt.Sprintf("%s://%s/participation/v1/channels", protocol, n.OrdererAddress(o, AdminPort))
 	req := GenerateJoinRequest(url, channel, blockBytes)
 	authClient, unauthClient := OrdererOperationalClients(n, o)
 
@@ -87,7 +87,7 @@ func UpdateFull(n *Network, o *Orderer, channel string, envelope *common.Envelop
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	url := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels", protocol, n.OrdererPort(o, AdminPort))
+	url := fmt.Sprintf("%s://%s/participation/v1/channels", protocol, n.OrdererAddress(o, AdminPort))
 	authClient, unauthClient := OrdererOperationalClientsTimeShift(n, o, timeShift)
 
 	client := unauthClient
@@ -181,7 +181,7 @@ func ListE(n *Network, o *Orderer) (ChannelList, error) {
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	listChannelsURL := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels", protocol, n.OrdererPort(o, AdminPort))
+	listChannelsURL := fmt.Sprintf("%s://%s/participation/v1/channels", protocol, n.OrdererAddress(o, AdminPort))
 
 	body, err := getBodyE(authClient, listChannelsURL)
 	if err != nil {
@@ -264,7 +264,7 @@ func ListOneE(n *Network, o *Orderer, channel string) (ChannelInfo, error) {
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	listChannelURL := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels/%s", protocol, n.OrdererPort(o, AdminPort), channel)
+	listChannelURL := fmt.Sprintf("%s://%s/participation/v1/channels/%s", protocol, n.OrdererAddress(o, AdminPort), channel)
 
 	body, err := getBodyE(authClient, listChannelURL)
 	if err != nil {
@@ -290,7 +290,7 @@ func FetchTimeShift(n *Network, o *Orderer, channel string, blockID string, time
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	fetchURL := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels/%s/blocks/%s", protocol, n.OrdererPort(o, AdminPort), channel, blockID)
+	fetchURL := fmt.Sprintf("%s://%s/participation/v1/channels/%s/blocks/%s", protocol, n.OrdererAddress(o, AdminPort), channel, blockID)
 
 	body, err := getBodyBinary(authClient, fetchURL)()
 	if err != nil {
@@ -310,7 +310,7 @@ func Remove(n *Network, o *Orderer, channel string) {
 	if n.TLSEnabled {
 		protocol = "https"
 	}
-	url := fmt.Sprintf("%s://127.0.0.1:%d/participation/v1/channels/%s", protocol, n.OrdererPort(o, AdminPort), channel)
+	url := fmt.Sprintf("%s://%s/participation/v1/channels/%s", protocol, n.OrdererAddress(o, AdminPort), channel)
 
 	req, err := http.NewRequest(http.MethodDelete, url, nil)
 	Expect(err).NotTo(HaveOccurred())

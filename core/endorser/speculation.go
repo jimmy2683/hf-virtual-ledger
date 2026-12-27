@@ -7,7 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 package endorser
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"strconv"
 	"time"
 
@@ -16,9 +18,11 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// gRPC metadata keys carrying Virtual Ledger speculation hints. Hints are not signed:
-// they only select the overlay snapshot to simulate against, and commit-time
-// validation decides whether the resulting speculative reads are valid.
+// gRPC metadata keys carrying Virtual Ledger speculation hints. The hints select the
+// overlay snapshot to simulate against; commit-time validation decides whether the
+// resulting speculative reads are valid. Because an overlay holds uncommitted
+// values, an endorser serves it only to a proposal whose hints a peer's gateway
+// signed (SpeculationHintMessage), never to a caller that merely sets the keys.
 const (
 	// SpeculationEpochMetadataKey carries the epoch of the shard log the index refers to
 	SpeculationEpochMetadataKey = "vl-shard-epoch"
@@ -26,6 +30,12 @@ const (
 	SpeculationIndexMetadataKey = "vl-shard-index"
 	// SpeculationSubmitIntentMetadataKey marks a proposal the client intends to submit
 	SpeculationSubmitIntentMetadataKey = "vl-submit-intent"
+	// SpeculationSignerMetadataKey carries the serialized identity of the peer whose
+	// gateway chose the position (binary: gRPC base64-encodes "-bin" keys)
+	SpeculationSignerMetadataKey = "vl-hint-signer-bin"
+	// SpeculationSignatureMetadataKey carries that peer's signature of the
+	// SpeculationHintMessage of the proposal
+	SpeculationSignatureMetadataKey = "vl-hint-signature-bin"
 
 	defaultSpeculationWaitTimeout = 2 * time.Second
 )
@@ -39,6 +49,41 @@ type SpeculationHints struct {
 	Index uint64
 	// SubmitIntent is true when the client intends to submit the transaction
 	SubmitIntent bool
+	// Signer and Signature authenticate the hints (SpeculationHintMessage)
+	Signer, Signature []byte
+}
+
+// SpeculationHintMessage returns the bytes a gateway signs to let endorsers
+// simulate a proposal against the overlay at (epoch, index). It binds the hints
+// to the exact proposal (its hash), so that they cannot be reused for another.
+func SpeculationHintMessage(channelID, shard string, proposalHash []byte, epoch, index uint64, submitIntent bool) []byte {
+	var b bytes.Buffer
+	b.WriteString("vl-speculation-hint/v1")
+	for _, field := range [][]byte{[]byte(channelID), []byte(shard), proposalHash} {
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(field)))
+		b.Write(field)
+	}
+	_ = binary.Write(&b, binary.BigEndian, epoch)
+	_ = binary.Write(&b, binary.BigEndian, index)
+	if submitIntent {
+		b.WriteByte(1)
+	} else {
+		b.WriteByte(0)
+	}
+	return b.Bytes()
+}
+
+// singleBinary returns the one value of a binary metadata key, or nil
+func singleBinary(md metadata.MD, key string) ([]byte, error) {
+	values := md.Get(key)
+	switch len(values) {
+	case 0:
+		return nil, nil
+	case 1:
+		return []byte(values[0]), nil
+	default:
+		return nil, errors.Errorf("more than one %s value", key)
+	}
 }
 
 // SpeculationHintsFromContext returns the hints in the incoming gRPC metadata of ctx,
@@ -73,6 +118,12 @@ func SpeculationHintsFromContext(ctx context.Context) (*SpeculationHints, error)
 			return nil, errors.Wrapf(err, "invalid %s value", SpeculationSubmitIntentMetadataKey)
 		}
 	}
+	if hints.Signer, err = singleBinary(md, SpeculationSignerMetadataKey); err != nil {
+		return nil, err
+	}
+	if hints.Signature, err = singleBinary(md, SpeculationSignatureMetadataKey); err != nil {
+		return nil, err
+	}
 	return hints, nil
 }
 
@@ -97,6 +148,9 @@ type Speculation struct {
 	HashFunc func([]byte) ([]byte, error)
 	// WaitTimeout bounds the wait for the requested index; zero means two seconds
 	WaitTimeout time.Duration
+	// VerifyHint checks that signer, a peer of an organisation of the channel,
+	// signed message with signature. Without it, no proposal is speculated.
+	VerifyHint func(channelID string, signer, message, signature []byte) error
 }
 
 // SpeculationUnavailable starts the message of an endorsement that failed because
@@ -107,16 +161,29 @@ const SpeculationUnavailable = "speculative snapshot not available"
 
 // view returns the overlay view to simulate up against, or nil when the proposal
 // is not simulated speculatively
-func (s *Speculation) view(up *UnpackedProposal, hints *SpeculationHints, isSysCC func(string) bool) (speculative.View, error) {
+func (s *Speculation) view(ctx context.Context, up *UnpackedProposal, hints *SpeculationHints, isSysCC func(string) bool) (speculative.View, error) {
 	if s == nil || hints == nil || up.ChannelID() == "" || isSysCC(up.ChaincodeName) ||
 		!acquireTxSimulator(up.ChannelID(), up.ChaincodeName) || !s.Enabled(up.ChannelID()) {
 		return nil, nil
+	}
+	// the overlay holds uncommitted values: serve it only to proposals whose hints a
+	// peer's gateway signed for this very proposal, with the intent to submit it
+	if !hints.SubmitIntent {
+		return nil, errors.Errorf("%s: the proposal is not marked for submission", SpeculationUnavailable)
+	}
+	if s.VerifyHint == nil {
+		return nil, errors.Errorf("%s: speculation hints cannot be authenticated by this peer", SpeculationUnavailable)
+	}
+	message := SpeculationHintMessage(up.ChannelID(), up.ChaincodeName, up.ProposalHash, hints.Epoch, hints.Index, hints.SubmitIntent)
+	if err := s.VerifyHint(up.ChannelID(), hints.Signer, message, hints.Signature); err != nil {
+		return nil, errors.WithMessagef(err, "%s: speculation hints are not authenticated", SpeculationUnavailable)
 	}
 	timeout := s.WaitTimeout
 	if timeout == 0 {
 		timeout = defaultSpeculationWaitTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// the wait ends when the client goes away, not only at the timeout
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// waiting happens here, before a simulator (and its shared lock on the state
 	// database) is acquired

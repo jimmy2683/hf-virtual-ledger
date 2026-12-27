@@ -1,0 +1,11 @@
+{
+  "peers": {
+    "Org1.peer0": true,
+    "Org1.peer1": true,
+    "Org2.peer0": true,
+    "Org2.peer1": true
+  },
+  "conserved": true,
+  "matched": 2,
+  "ok": true
+}

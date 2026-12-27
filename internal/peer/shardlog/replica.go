@@ -172,6 +172,13 @@ func overlayWrites(r *shardlogpb.Reserve) []speculative.Write {
 	return writes
 }
 
+// Track registers a shard this replica serves, before its replication starts, so
+// that views of it are waited for rather than refused as not replicated while the
+// replicating goroutine has yet to run
+func (r *Replica) Track(channel, shard string) {
+	r.shard(channel, shard, true)
+}
+
 // Replicate subscribes to a shard log through source and applies its entries until
 // ctx is done, resubscribing after errors with the given delay
 func (r *Replica) Replicate(ctx context.Context, source Source, channel, shard string, retryDelay time.Duration) {

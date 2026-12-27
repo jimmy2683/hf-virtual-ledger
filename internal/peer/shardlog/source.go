@@ -38,11 +38,11 @@ func (s *localStream) Recv() (*shardlogpb.LogEntry, error) {
 
 // Subscribe implements Source
 func (s *LocalSource) Subscribe(ctx context.Context, channel, shard string, epoch, from uint64) (EntryStream, error) {
-	l, err := s.Sequencer.shardLog(channel, shard)
+	l, stop, err := s.Sequencer.readable(channel, shard)
 	if err != nil {
 		return nil, err
 	}
-	if epoch != l.epoch {
+	if epoch != l.currentEpoch() {
 		from = 0 // starts with a snapshot, which tells the subscriber the epoch
 	}
 	stream := &localStream{entries: make(chan *shardlogpb.LogEntry), errs: make(chan error, 1)}
@@ -54,7 +54,7 @@ func (s *LocalSource) Subscribe(ctx context.Context, channel, shard string, epoc
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		})
+		}, stop)
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -90,5 +90,24 @@ func (s *RemoteSource) Subscribe(ctx context.Context, channel, shard string, epo
 	if err != nil {
 		return nil, err
 	}
-	return s.Client.Subscribe(ctx, &shardlogpb.SubscribeRequest{Envelope: envBytes})
+	stream, err := s.Client.Subscribe(ctx, &shardlogpb.SubscribeRequest{Envelope: envBytes})
+	if err != nil {
+		return nil, err
+	}
+	// the call returns before the leader has checked the subscription; its header
+	// comes once the leader has accepted it, and a refusal ends the stream without
+	// one. Waiting for it keeps the replica from reporting itself subscribed, and
+	// handing out positions, to a leader that refuses it (issue VL-28).
+	md, err := stream.Header()
+	if err != nil {
+		return nil, err
+	}
+	if len(md.Get(subscriptionAcceptedHeader)) == 0 {
+		// ended without a header: the leader refused, and the stream holds why
+		if _, err := stream.Recv(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("the shard log leader did not accept the subscription")
+	}
+	return stream, nil
 }

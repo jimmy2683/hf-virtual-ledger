@@ -12,6 +12,7 @@ import (
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
 	"github.com/hyperledger/fabric/core/ledger/internal/version"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/privacyenabledstate"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	"github.com/hyperledger/fabric/core/ledger/speculative"
 )
 
@@ -54,7 +55,11 @@ func (v *validator) validateSpecRead(
 	updates *privacyenabledstate.PubUpdateBatch,
 	specCtx *specReadContext,
 ) (bool, error) {
-	spec := kvRead.GetSpec()
+	spec, err := rwsetutil.SpecReadOf(kvRead)
+	if err != nil {
+		logger.Debugw("Speculative read does not decode", "namespace", ns, "key", kvRead.GetKey(), "error", err)
+		return false, nil
+	}
 	producer := spec.GetProducerTxId()
 	if kvRead.GetVersion() != nil || producer == "" || len(spec.GetValueHash()) == 0 {
 		logger.Debugw("Speculative read is malformed", "namespace", ns, "key", kvRead.GetKey())

@@ -1,0 +1,6 @@
+system,Transactions,reps,Throughput (tx/s) mean,Throughput (tx/s) sd,Mean commit time (ms) mean,Mean commit time (ms) sd,p99 commit time (ms) mean,p99 commit time (ms) sd,"Mean response time, all (ms) mean","Mean response time, all (ms) sd",Rejects per transaction mean,Rejects per transaction sd,Aborted transactions mean,Aborted transactions sd
+VL-3,1000,5,54.18,1.17,568.5,8.7,772.5,76.8,446.8,9.5,0.232,0.016,232.0,15.9
+VL-3,2500,5,53.79,1.27,578.7,14.0,978.8,259.8,457.3,12.7,0.227,0.01,567.2,24.8
+VL-3,5000,5,54.03,0.96,576.5,10.8,978.8,185.9,453.5,9.9,0.231,0.005,1156.2,26.2
+VL-3,7500,5,54.13,0.68,575.4,9.0,975.1,149.7,453.3,6.7,0.231,0.003,1730.8,23.7
+VL-3,10000,5,54.04,0.68,578.6,7.2,1055.3,283.5,458.8,5.5,0.225,0.002,2245.6,22.0

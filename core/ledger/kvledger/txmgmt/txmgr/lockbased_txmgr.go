@@ -610,9 +610,16 @@ func (txmgr *LockBasedTxMgr) Name() string {
 
 // CommitLostBlock implements method in interface kvledger.Recoverer
 func (txmgr *LockBasedTxMgr) CommitLostBlock(blockAndPvtdata *ledger.BlockAndPvtData) error {
+	return txmgr.CommitLostBlockWithOptions(blockAndPvtdata, validation.Options{})
+}
+
+// CommitLostBlockWithOptions is CommitLostBlock with the validation options that
+// were in effect when the block was first committed (the speculative-reads
+// capability decides how the reserved Virtual Ledger namespace is applied)
+func (txmgr *LockBasedTxMgr) CommitLostBlockWithOptions(blockAndPvtdata *ledger.BlockAndPvtData, opts validation.Options) error {
 	block := blockAndPvtdata.Block
 	logger.Debugf("Constructing updateSet for the block %d", block.GetHeader().GetNumber())
-	if _, _, _, err := txmgr.ValidateAndPrepare(blockAndPvtdata, false); err != nil {
+	if _, _, _, err := txmgr.ValidateAndPrepareWithOptions(blockAndPvtdata, false, opts); err != nil {
 		return err
 	}
 

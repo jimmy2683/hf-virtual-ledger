@@ -7,9 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 package shardlog
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/pem"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -30,6 +32,22 @@ import (
 type Candidate struct {
 	Address string
 	MSPID   string
+	// SignCert, when set, is the DER of the candidate's signing certificate: only
+	// that peer may speak as this candidate. Without it, any peer of MSPID may.
+	SignCert []byte
+}
+
+// signerCert returns the DER of the certificate in a serialized identity
+func signerCert(serializedIdentity []byte) ([]byte, error) {
+	sid := &mspproto.SerializedIdentity{}
+	if err := proto.Unmarshal(serializedIdentity, sid); err != nil {
+		return nil, errors.Wrap(err, "malformed serialized identity")
+	}
+	block, _ := pem.Decode(sid.GetIdBytes())
+	if block == nil {
+		return nil, errors.New("the identity holds no PEM certificate")
+	}
+	return block.Bytes, nil
 }
 
 // preference returns the candidates' indices in the order in which they should
@@ -90,7 +108,14 @@ type Election struct {
 	sender        leaseSender
 	seq           *Sequencer
 	deserializers IdentityDeserializerProvider
+	// admission bounds the lease messages verified at once, apart from the
+	// sequencer's requests, so that neither can starve the other
+	admission *admission
 }
+
+// leaseRequestsPerShard bounds, per candidate and elected shard, the lease
+// messages an acceptor verifies at once; honest candidates send one at a time
+const leaseRequestsPerShard = 4
 
 type electedShard struct {
 	mu           sync.Mutex
@@ -114,6 +139,9 @@ func NewElection(conf ElectionConfig, seq *Sequencer, sender leaseSender, deseri
 		return nil, errors.Errorf("lease duration %s is too short", duration)
 	}
 	maxSkew := conf.MaxClockSkew
+	if maxSkew < 0 {
+		return nil, errors.Errorf("maximum clock skew %s is negative", maxSkew)
+	}
 	if maxSkew == 0 {
 		maxSkew = 15 * time.Minute
 	}
@@ -129,6 +157,11 @@ func NewElection(conf ElectionConfig, seq *Sequencer, sender leaseSender, deseri
 		deserializers: deserializers,
 	}
 	e.acceptor = newAcceptor(e.now(), duration, duration)
+	elected := 0
+	for _, shards := range conf.Shards {
+		elected += len(shards)
+	}
+	e.admission = newAdmission(max(64, leaseRequestsPerShard*len(conf.Candidates)*elected), 0, 0)
 	for channel, shards := range conf.Shards {
 		for _, shard := range shards {
 			key := shardKey{channel, shard}
@@ -216,8 +249,18 @@ func (e *Election) round(ctx context.Context, key shardKey, sh *electedShard) {
 // exchange sends msg to every candidate and feeds the replies to the proposer
 // until the round ends or moves on; it returns the proposal to send next, if any
 func (e *Election) exchange(ctx context.Context, sh *electedShard, msg *shardlogpb.LeaseMessage) *shardlogpb.LeaseMessage {
+	// every message may take the whole phase to arrive, even when the round is
+	// decided earlier: a slow acceptor still receives the proposal (it starts its
+	// timer on receipt, after the holder, which keeps rule 2), and its reply still
+	// tells its boot. The sends end at the phase timeout or when ctx is done.
 	ctx, cancel := context.WithTimeout(ctx, e.duration/5)
-	defer cancel()
+	var sends sync.WaitGroup
+	defer func() {
+		go func() {
+			sends.Wait()
+			cancel()
+		}()
+	}()
 	type reply struct {
 		from uint32
 		resp *shardlogpb.LeaseResponse
@@ -225,7 +268,9 @@ func (e *Election) exchange(ctx context.Context, sh *electedShard, msg *shardlog
 	replies := make(chan reply, len(e.candidates))
 	for i := range e.candidates {
 		to := uint32(i)
+		sends.Add(1)
 		go func() {
+			defer sends.Done()
 			if to == e.self {
 				replies <- reply{to, e.acceptor.handle(e.now(), msg)}
 				return
@@ -235,6 +280,11 @@ func (e *Election) exchange(ctx context.Context, sh *electedShard, msg *shardlog
 				logger.Debugw("Lease message not answered", "candidate", e.candidates[to].Address, "error", err)
 				resp = &shardlogpb.LeaseResponse{}
 			}
+			// a reply that arrives after the round moved on still tells the
+			// acceptor's boot, so that the next proposal names it (VL-13)
+			sh.mu.Lock()
+			sh.prop.learnBoot(to, resp)
+			sh.mu.Unlock()
 			replies <- reply{to, resp}
 		}()
 	}
@@ -282,9 +332,15 @@ func (e *Election) Leader(_ context.Context, req *shardlogpb.LeaderRequest) (*sh
 }
 
 // Lease implements shardlogpb.ShardLeaseServer: it answers another candidate's
-// signed lease message as an acceptor
+// signed lease message as an acceptor. A message beyond the bound on concurrent
+// verifications is refused before any parsing or signature check.
 func (e *Election) Lease(_ context.Context, req *shardlogpb.LeaseRequest) (*shardlogpb.LeaseResponse, error) {
+	release, err := e.admission.request()
+	if err != nil {
+		return nil, err
+	}
 	msg, err := e.checkLease(req)
+	release()
 	if err != nil {
 		return nil, err
 	}
@@ -345,12 +401,14 @@ func (e *Election) checkLease(req *shardlogpb.LeaseRequest) (*shardlogpb.LeaseMe
 	if err := id.Verify(env.GetPayload(), env.GetSignature()); err != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "lease message signature is not valid: %s", err)
 	}
-	role, err := proto.Marshal(&mspproto.MSPRole{MspIdentifier: mspID, Role: mspproto.MSPRole_PEER})
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if err := id.SatisfiesPrincipal(&mspproto.MSPPrincipal{PrincipalClassification: mspproto.MSPPrincipal_ROLE, Principal: role}); err != nil {
+	if err := requirePeerRole(id); err != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "lease message signer is not a peer: %s", err)
+	}
+	if pinned := e.candidates[from].SignCert; len(pinned) > 0 {
+		cert, err := signerCert(shdr.GetCreator())
+		if err != nil || !bytes.Equal(cert, pinned) {
+			return nil, status.Errorf(codes.PermissionDenied, "lease message signer is not candidate %d's peer", from)
+		}
 	}
 	return msg, nil
 }

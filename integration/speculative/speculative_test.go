@@ -20,7 +20,6 @@ import (
 	"github.com/hyperledger/fabric/integration/nwo/commands"
 	"github.com/hyperledger/fabric/internal/peer/shardlog/shardlogpb"
 	"github.com/hyperledger/fabric/protoutil"
-	dcli "github.com/moby/moby/client"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gbytes"
@@ -109,8 +108,7 @@ var _ = Describe("Virtual Ledger speculative reads", func() {
 		var err error
 		testDir, err = os.MkdirTemp("", "speculative")
 		Expect(err).NotTo(HaveOccurred())
-		client, err := dcli.New(dcli.FromEnv)
-		Expect(err).NotTo(HaveOccurred())
+		client := dockerClient()
 
 		config := nwo.BasicEtcdRaft()
 		config.Profiles[0].Blocks = blocks

@@ -11,12 +11,15 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/core/ledger"
 	"github.com/hyperledger/fabric/core/ledger/internal/version"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	"github.com/hyperledger/fabric/core/ledger/speculative"
+	"github.com/hyperledger/fabric/protoutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func specValueHash(v string) []byte {
@@ -41,6 +44,43 @@ func handCraftedSpecTx(t *testing.T, txid string, marker bool, build func(b *rws
 	return &txAndPvtdata{Txid: txid, Envelope: env}
 }
 
+// createLedgerWithCapabilities creates a ledger whose genesis configuration has
+// the given application capabilities, so that the ledger's recovery, which reads
+// the capability from the configuration, sees what the committer saw
+func createLedgerWithCapabilities(t *testing.T, env *env, id string, caps ...string) *testLedger {
+	genesisBlk, err := constructTestGenesisBlock(id)
+	require.NoError(t, err)
+	envelope, err := protoutil.ExtractEnvelope(genesisBlk, 0)
+	require.NoError(t, err)
+	payload, err := protoutil.UnmarshalPayload(envelope.GetPayload())
+	require.NoError(t, err)
+	configEnv := &common.ConfigEnvelope{}
+	require.NoError(t, proto.Unmarshal(payload.GetData(), configEnv))
+	capabilities := map[string]*common.Capability{}
+	for _, c := range caps {
+		capabilities[c] = &common.Capability{}
+	}
+	app := configEnv.GetConfig().GetChannelGroup().GetGroups()["Application"]
+	require.NotNil(t, app)
+	app.Values["Capabilities"] = &common.ConfigValue{Value: protoutil.MarshalOrPanic(&common.Capabilities{Capabilities: capabilities}), ModPolicy: "Admins"}
+	payload.Data = protoutil.MarshalOrPanic(configEnv)
+	envelope.Payload = protoutil.MarshalOrPanic(payload)
+	genesisBlk.Data.Data[0] = protoutil.MarshalOrPanic(envelope)
+	genesisBlk.Header.DataHash = protoutil.ComputeBlockDataHash(genesisBlk.Data)
+
+	lgr, err := env.ledgerMgr.CreateLedger(id, genesisBlk)
+	require.NoError(t, err)
+	return &testLedger{
+		client:    newClient(lgr, id, t),
+		committer: newCommitter(lgr, t),
+		verifier:  newVerifier(lgr, t),
+		lgrid:     id,
+		lgr:       lgr,
+		config:    env.initializer.Config,
+		t:         t,
+	}
+}
+
 func commitWithOptions(t *testing.T, l *testLedger, opts *ledger.CommitOptions, txs ...*txAndPvtdata) {
 	blk := l.blkgen.nextBlockAndPvtdata(txs, make(ledger.TxMissingPvtData))
 	require.NoError(t, l.lgr.CommitLegacy(blk, opts))
@@ -52,7 +92,13 @@ func TestSpeculativeReadsEndToEnd(t *testing.T) {
 	env.initLedgerMgmt()
 
 	run := func(ledgerID string, speculativeReads bool) *testLedger {
-		l := env.createTestLedgerFromGenesisBlk(ledgerID)
+		// the committer passes the option the channel's configuration gives
+		var l *testLedger
+		if speculativeReads {
+			l = createLedgerWithCapabilities(t, env, ledgerID, "V2_5", "VL_SPECULATIVE_READS")
+		} else {
+			l = env.createTestLedgerFromGenesisBlk(ledgerID)
+		}
 		opts := &ledger.CommitOptions{SpeculativeReads: speculativeReads}
 
 		// block 1: acctA = 100 at (1, 0)

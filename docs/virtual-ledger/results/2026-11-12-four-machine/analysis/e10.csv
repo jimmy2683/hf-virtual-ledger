@@ -1,0 +1,7 @@
+system,Hot accounts,reps,Throughput (tx/s) mean,Throughput (tx/s) sd,Mean commit time (ms) mean,Mean commit time (ms) sd,p99 commit time (ms) mean,p99 commit time (ms) sd,"Mean response time, all (ms) mean","Mean response time, all (ms) sd",Rejects per transaction mean,Rejects per transaction sd,Aborted transactions mean,Aborted transactions sd
+Stock Fabric,1,5,4.4,0.17,7009.5,284.2,106819.9,14283.7,7009.5,284.2,11.545,0.7,0.0,0.0
+Stock Fabric,16,5,40.52,1.92,742.7,15.0,3647.7,419.0,742.7,15.0,0.298,0.036,0.0,0.0
+Stock Fabric,256,5,53.98,1.17,584.2,13.8,1200.1,584.0,584.2,13.8,0.01,0.008,0.0,0.0
+VL-3,1,5,49.67,1.9,634.3,27.5,1375.3,342.3,634.3,27.5,0.428,0.041,0.0,0.0
+VL-3,16,5,50.47,2.23,621.5,27.1,1181.5,357.5,621.5,27.1,0.002,0.002,0.0,0.0
+VL-3,256,5,51.15,2.3,614.1,28.3,1010.2,258.7,614.1,28.3,0.0,0.0,0.0,0.0

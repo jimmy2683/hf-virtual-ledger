@@ -1,0 +1,6 @@
+host: 8 hardware threads (11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz), 15 GiB; Linux 7.1.5+kali-amd64; go1.27.0 linux/amd64
+started: 2026-11-10T14:42:31+05:30
+uncommitted changes on top of COMMIT: the VL-15..VL-21 fixes, the experiment suite and the
+setting peer.shardLog.reserveConflictRetries (default 2), auditlog Entries 24-34.
+A full re-run, on request, of ../2026-11-10-experiments (experiments 1 to 10) and
+../2026-11-10-followup (11 to 13) with the final code; it supersedes both.

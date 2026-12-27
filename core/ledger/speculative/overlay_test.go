@@ -192,6 +192,7 @@ func TestOverlayHorizonForgetsResolvedProducers(t *testing.T) {
 	require.NoError(t, err)
 	requireNoEntry(t, v5, "a")
 	requireEntry(t, v5, "b", "3", "tx3")
+	v5.Release() // views in use keep what they can see (VL-12)
 
 	// a lower horizon changes nothing; one beyond its own entry is invalid
 	require.NoError(t, o.ApplyHorizon(7, 3))
@@ -234,4 +235,86 @@ func TestRestoreOverlay(t *testing.T) {
 	o, err = RestoreOverlay(0, 0, 0, nil)
 	require.NoError(t, err)
 	require.Equal(t, Size{}, o.Size())
+}
+
+// TestViewIsStableAcrossAHorizon is the regression test of issue VL-12: a horizon
+// that passes the index of a view in use must not take away what that view can
+// see, or a simulation running on it would read a value change mid-run
+func TestViewIsStableAcrossAHorizon(t *testing.T) {
+	o := NewOverlay()
+	require.NoError(t, o.ApplyReserve(1, "p1", []Write{{Namespace: "ns", Key: "a", Value: []byte("v1")}}))
+	require.NoError(t, o.ApplyReserve(2, "p2", []Write{{Namespace: "ns", Key: "a", Value: []byte("v2")}}))
+	require.NoError(t, o.ApplyCommit(3, 9, "p2"))
+
+	view, err := o.ViewAt(2)
+	require.NoError(t, err)
+	got := func(v View) string {
+		e, ok := v.Get("ns", "a")
+		require.True(t, ok)
+		return string(e.Value)
+	}
+	require.Equal(t, "v2", got(view), "p2 committed after index 2, so the view still sees it")
+
+	// a horizon at 4 forgets producers resolved before 4, p2 included...
+	require.NoError(t, o.ApplyHorizon(4, 4))
+	_, err = o.ViewAt(2)
+	require.ErrorContains(t, err, "below the horizon", "no new view below the horizon")
+	// ...but not while a view that sees it is in use
+	require.Equal(t, "v2", got(view), "the view in use is unchanged")
+	require.Equal(t, 1, o.Size().Views)
+
+	view.Release()
+	view.Release() // idempotent
+	require.Zero(t, o.Size().Views)
+	require.Equal(t, 1, o.Size().Producers, "p2 is forgotten once the view is released; p1 is pending")
+	views := o.Size().Versions
+	require.Equal(t, 1, views, "only p1's version remains")
+}
+
+func TestViewsAreCountedPerIndex(t *testing.T) {
+	o := NewOverlay()
+	require.NoError(t, o.ApplyReserve(1, "p1", []Write{{Namespace: "ns", Key: "a", Value: []byte("v1")}}))
+	require.NoError(t, o.ApplyDrop(2, "p1"))
+	v1, err := o.ViewAt(1)
+	require.NoError(t, err)
+	v2, err := o.ViewAt(1)
+	require.NoError(t, err)
+	empty, err := o.ViewAt(0)
+	require.NoError(t, err)
+	require.NoError(t, o.ApplyHorizon(3, 3))
+	require.Equal(t, 2, o.Size().Views, "the empty view at 0 is not counted")
+	empty.Release()
+	v1.Release()
+	require.Equal(t, 1, o.Size().Producers, "p1 is kept while another view at 1 is in use")
+	v2.Release()
+	require.Zero(t, o.Size().Producers)
+	require.Zero(t, o.Size().Views)
+}
+
+// Releasing a view at or above the horizon cannot free anything (a view keeps
+// only producers resolved after its index and before the horizon), so it must not
+// scan every resolved producer: endorsements release views at the current index
+// all the time, under the overlay's write lock
+func TestReleaseAboveTheHorizonDoesNotCollect(t *testing.T) {
+	o := NewOverlay()
+	require.NoError(t, o.ApplyReserve(1, "p1", []Write{{Namespace: "ns", Key: "a", Value: []byte("v1")}}))
+	require.NoError(t, o.ApplyCommit(2, 9, "p1"))
+	require.NoError(t, o.ApplyReserve(3, "p3", []Write{{Namespace: "ns", Key: "a", Value: []byte("v3")}}))
+	require.NoError(t, o.ApplyHorizon(4, 2))
+	before := o.collections
+	for range 10 {
+		v, err := o.ViewAt(4)
+		require.NoError(t, err)
+		v.Release()
+	}
+	require.Equal(t, before, o.collections, "no scan when views at or above the horizon are released")
+
+	// a view below a later horizon still frees what it kept when released
+	v, err := o.ViewAt(2)
+	require.NoError(t, err)
+	require.NoError(t, o.ApplyCommit(5, 10, "p3"))
+	require.NoError(t, o.ApplyHorizon(6, 6))
+	require.Equal(t, 1, o.Size().Resolved, "p3 is kept for the view at 2")
+	v.Release()
+	require.Zero(t, o.Size().Resolved, "and forgotten once it is released")
 }

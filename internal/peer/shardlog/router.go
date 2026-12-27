@@ -26,11 +26,19 @@ type router struct {
 	logs       []logClient                   // per candidate; this peer's own sequencer for itself
 	sources    []Source                      // per candidate; a local source for itself
 	leases     []shardlogpb.ShardLeaseClient // per candidate; nil for this peer
-	election   *Election                     // this peer's election, if it is a candidate
+	election   leaseOracle                   // this peer's election or raft groups, if it is a candidate
 	timeout    time.Duration                 // bounds a leader lookup
+	// local, when set, is this candidate's own log: a Raft member holds the same
+	// entries as the leader, so its replica reads them here whoever leads
+	local Source
 
 	mu      sync.Mutex
 	leaders map[shardKey]uint32
+}
+
+// leaseOracle tells which candidate leads a shard, as far as this candidate knows
+type leaseOracle interface {
+	leaseOf(key shardKey) *shardlogpb.Lease
 }
 
 // errNoLeader is returned when no candidate knows of a live lease for a shard
@@ -145,6 +153,9 @@ func (r *router) Confirm(ctx context.Context, req *shardlogpb.ConfirmRequest) (*
 // stream fails, for example because the leader's lease ended, the leader is looked
 // up again at the next subscription.
 func (r *router) Subscribe(ctx context.Context, channel, shard string, epoch, from uint64) (EntryStream, error) {
+	if r.local != nil {
+		return r.local.Subscribe(ctx, channel, shard, epoch, from)
+	}
 	key := shardKey{channel, shard}
 	idx, err := r.leader(ctx, key)
 	if err != nil {

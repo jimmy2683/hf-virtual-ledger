@@ -1,0 +1,5 @@
+/dev/shm/vl-2m/vlexp162903737/crypto/ca-certs.pem
+/dev/shm/vl-2m/vlexp162903737/crypto/peerOrganizations/org1.example.com/users/User1@org1.example.com/msp/signcerts/User1@org1.example.com-cert.pem
+/dev/shm/vl-2m/vlexp162903737/crypto/peerOrganizations/org1.example.com/users/User1@org1.example.com/msp/keystore/priv_sk
+/dev/shm/vl-2m/vlexp162903737/crypto/peerOrganizations/org2.example.com/users/User1@org2.example.com/msp/signcerts/User1@org2.example.com-cert.pem
+/dev/shm/vl-2m/vlexp162903737/crypto/peerOrganizations/org2.example.com/users/User1@org2.example.com/msp/keystore/priv_sk

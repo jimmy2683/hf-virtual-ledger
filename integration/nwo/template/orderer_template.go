@@ -9,7 +9,7 @@ package template
 const DefaultOrderer = `---
 {{ with $w := . -}}
 General:
-  ListenAddress: 127.0.0.1
+  ListenAddress: {{ .OrdererHost Orderer }}
   ListenPort: {{ .OrdererPort Orderer "Listen" }}
   Throttling:
    # Rate is the maximum rate for all clients combined.
@@ -37,7 +37,7 @@ General:
     ReplicationBufferSize: 20971520
     ReplicationPullTimeout: 5s
     ReplicationRetryTimeout: 5s
-    ListenAddress: 127.0.0.1
+    ListenAddress: {{ .OrdererHost Orderer }}
     ListenPort: {{ .OrdererPort Orderer "Cluster" }}
   Keepalive:
     ServerMinInterval: 60s
@@ -72,7 +72,7 @@ Consensus:
   SnapDir: {{ .OrdererDir Orderer }}/etcdraft/snapshot
   EvictionSuspicion: 5s
 Operations:
-  ListenAddress: 127.0.0.1:{{ .OrdererPort Orderer "Operations" }}
+  ListenAddress: {{ .OrdererHost Orderer }}:{{ .OrdererPort Orderer "Operations" }}
   TLS:
     Enabled: {{ .TLSEnabled }}
     PrivateKey: {{ $w.OrdererLocalTLSDir Orderer }}/server.key
@@ -95,7 +95,7 @@ Metrics:
     WriteInterval: 5s
     Prefix: {{ ReplaceAll (ToLower Orderer.ID) "." "_" }}
 Admin:
-  ListenAddress: 127.0.0.1:{{ .OrdererPort Orderer "Admin" }}
+  ListenAddress: {{ .OrdererHost Orderer }}:{{ .OrdererPort Orderer "Admin" }}
   TLS:
     Enabled: {{ .TLSEnabled }}
     PrivateKey: {{ $w.OrdererLocalTLSDir Orderer }}/server.key

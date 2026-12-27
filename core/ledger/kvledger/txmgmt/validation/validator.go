@@ -105,10 +105,10 @@ func (v *validator) validateAndPrepareBatch(blk *block, doMVCCValidation bool) (
 			logger.Debugf("Block [%d] Transaction index [%d] TxId [%s] marked as valid by state validator. ContainsPostOrderWrites [%t]", blk.num, tx.indexInBlock, tx.id, tx.containsPostOrderWrites)
 
 			committingTxHeight := version.NewHeight(blk.num, uint64(tx.indexInBlock))
-			if err := updates.applyWriteSet(tx.rwset, committingTxHeight, v.db, tx.containsPostOrderWrites); err != nil {
+			if err := updates.applyWriteSet(tx.rwset, committingTxHeight, v.db, tx.containsPostOrderWrites, specCtx.enabled); err != nil {
 				return nil, nil, err
 			}
-			if carriesSpeculativeMarker(tx.rwset) {
+			if specCtx.enabled && carriesSpeculativeMarker(tx.rwset) {
 				updates.applyLastWriterRecords(tx.rwset, tx.id, committingTxHeight)
 			}
 
@@ -147,7 +147,7 @@ func (v *validator) validateTx(txRWSet *rwsetutil.TxRwSet, updates *publicAndHas
 		if specCtx.enabled {
 			var committedReads []*kvrwset.KVRead
 			for _, kvRead := range reads {
-				if kvRead.GetSpec() == nil {
+				if len(kvRead.GetSpec()) == 0 {
 					committedReads = append(committedReads, kvRead)
 					continue
 				}

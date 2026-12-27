@@ -1,0 +1,6 @@
+== packages ok:   204
+== packages FAIL: 26
+grep: /home/cs23btech11023/workspace/results/2026-11-11-vedan-tests/full.txt: binary file matches
+FAIL	github.com/hyperledger/fabric/core/chaincode/platforms/util	0.074s
+FAIL	github.com/hyperledger/fabric/core/container/dockercontroller	0.319s
+FAIL	github.com/hyperledger/fabric/core/ledger/kvledger	6.243s

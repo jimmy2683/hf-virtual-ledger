@@ -1,0 +1,6 @@
+== packages ok:   203
+== packages FAIL: 27
+grep: /home/jimmy2683/Hyperledger/hf/docs/virtual-ledger/results/2026-11-10-rerun/tests/full.txt: binary file matches
+FAIL	github.com/hyperledger/fabric/core/chaincode/platforms/util	0.131s
+FAIL	github.com/hyperledger/fabric/core/container/dockercontroller	0.320s
+FAIL	github.com/hyperledger/fabric/core/ledger/kvledger	16.010s

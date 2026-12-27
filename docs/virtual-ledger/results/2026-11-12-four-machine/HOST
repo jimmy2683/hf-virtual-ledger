@@ -1,0 +1,16 @@
+Four-machine campaign, 2026-11-12. Every run: a multi-organisation Fabric network over three servers,
+clients on the laptop; all traffic over the real network (no delay added, no tunnel).
+  vedan   192.168.50.59   2x Intel Xeon E5-2690 v4, 56 threads, 188 GiB, disk   Org1 peers + orderer1 (3 threads per lane, taskset)
+  varuna  192.168.50.54   2x AMD EPYC 7452, 128 threads, 251 GiB, disk           Org2 peers + orderer2 (3 threads per lane); shared with another user's jobs
+  ocs     192.168.161.119 Intel Xeon Gold 6338, 4 CPUs, 7 GiB, disk             orderer3; a live web/database server
+  laptop  192.168.31.179  Intel Core i5-11300H, 8 threads, Wi-Fi                 the clients (test processes) and the driver
+Storage (/var/tmp/vldist): varuna and ocs on disk (varuna's has a write cache: ~1 ms writes; ocs a virtual disk: ~2 ms);
+vedan's in RAM (/dev/shm): its single rotating disk, shared by 16 parallel runs, made every write wait ~80 ms
+(measured: w_await 82 ms, iowait 22%), an artefact of running in parallel. 16 runs in parallel (lanes).
+rtt laptop->192.168.50.59: rtt min/avg/max/mdev = 0.970/3.119/5.026/1.693 ms
+rtt laptop->192.168.50.54: rtt min/avg/max/mdev = 1.034/3.143/4.842/1.659 ms
+rtt laptop->192.168.161.119: rtt min/avg/max/mdev = 1.056/2.957/5.072/1.803 ms
+Orderers' Raft WAL segments: 8 MB (FABRIC_ETCDRAFT_WAL_SEGMENT_MB; etcd's default is 64 MB, each preallocated), for every orderer and system alike: ocs has 4.6 GB of free disk for 16 runs at once.
+Laptop also ran two unrelated jobs of the user's at nice 5 (kg/controls.py, kg/weighting.py), together ~5 of its 8 threads; the clients ran at normal priority.
+Balance check: from 03:38 the harness waits until every peer has reached the highest ledger height before comparing balances (waitConverged). Before, it compared right after the last client heard VALID from its gateway, so a peer on another machine still applying the last block (measured: 0.88 s behind) failed the check although all peers committed the same blocks; the 6 runs that failed this way (5) or on a Wi-Fi stall (e11-vl-c3-r1) - e11-vl-c3-r1, e14-vl-raft-c3-r5, e15-vl-raft-r1, e6-vanilla-r2, e6-vanilla-r3, e6-vl-r3 - were run again with the fixed check and passed; their .failed.json files are kept.
+Campaign ran 02:36-04:03 (165 runs). Two earlier attempts were stopped and discarded: ocs's disk (64 MB WAL segments) and vedan's rotating disk; their partial files are in vl4m/run/aborted-1 and aborted-2, outside the results.

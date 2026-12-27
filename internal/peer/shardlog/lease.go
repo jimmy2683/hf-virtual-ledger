@@ -7,6 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 package shardlog
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -29,7 +30,12 @@ import (
 //     rates within ±rho of real time, the holder's lease ends first whenever
 //     margin >= 2·rho/(1+rho); the default margin of 1% allows rho of about 0.5%.
 //  3. An acceptor refuses everything for one lease duration after it starts, so
-//     that what it forgot in a crash has expired.
+//     that what it forgot in a crash has expired. It also picks a random boot
+//     and accepts only proposals that name it, which proposers learn from its
+//     replies: a proposal recorded before a restart and replayed after the
+//     wait names an older boot and is refused, instead of granting a lease that
+//     nobody holds. Naming the boot of an acceptor that did not promise is safe,
+//     as in Paxos an acceptor may accept any ballot at least its promise.
 //
 // Message delays and losses affect only liveness. The state machines below are
 // driven by the caller's clock, so that tests can simulate drift and crashes.
@@ -51,6 +57,7 @@ func ballotLess(a, b *shardlogpb.Ballot) bool {
 // acceptor answers the lease protocol for every shard; one runs on each candidate
 type acceptor struct {
 	mu       sync.Mutex
+	boot     uint64        // chosen at start; proposals must name it
 	readyAt  time.Time     // refuses everything before this time
 	maxLease time.Duration // refuses longer leases: rule 3 covers only these
 	shards   map[shardKey]*acceptorShard
@@ -65,7 +72,21 @@ type acceptorShard struct {
 // newAcceptor returns an acceptor that started at now, refuses everything for
 // wait, and accepts leases of at most maxLease, which must not exceed wait
 func newAcceptor(now time.Time, wait, maxLease time.Duration) *acceptor {
-	return &acceptor{readyAt: now.Add(wait), maxLease: maxLease, shards: make(map[shardKey]*acceptorShard)}
+	boot, err := newEpoch() // a random, non-zero value
+	if err != nil {
+		panic(err) // the system's randomness is unavailable
+	}
+	return &acceptor{boot: boot, readyAt: now.Add(wait), maxLease: maxLease, shards: make(map[shardKey]*acceptorShard)}
+}
+
+// namesBoot reports whether a proposal names this acceptor's current boot
+func (a *acceptor) namesBoot(msg *shardlogpb.LeaseMessage) bool {
+	for _, b := range msg.GetAcceptorBoots() {
+		if b == a.boot {
+			return true
+		}
+	}
+	return false
 }
 
 // handle answers one lease message received at now
@@ -73,7 +94,7 @@ func (a *acceptor) handle(now time.Time, msg *shardlogpb.LeaseMessage) *shardlog
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if now.Before(a.readyAt) {
-		return &shardlogpb.LeaseResponse{}
+		return &shardlogpb.LeaseResponse{Boot: a.boot}
 	}
 	key := shardKey{msg.GetChannel(), msg.GetShard()}
 	s := a.shards[key]
@@ -85,21 +106,21 @@ func (a *acceptor) handle(now time.Time, msg *shardlogpb.LeaseMessage) *shardlog
 	switch msg.GetPhase() {
 	case shardlogpb.LeaseMessage_PREPARE:
 		if !ballotLess(s.promised, b) {
-			return &shardlogpb.LeaseResponse{Promised: s.promised}
+			return &shardlogpb.LeaseResponse{Promised: s.promised, Boot: a.boot}
 		}
 		s.promised = b
-		return &shardlogpb.LeaseResponse{Ok: true, Promised: b, Lease: s.leaseAt(now)}
+		return &shardlogpb.LeaseResponse{Ok: true, Promised: b, Lease: s.leaseAt(now), Boot: a.boot}
 	case shardlogpb.LeaseMessage_PROPOSE:
 		d := time.Duration(msg.GetDurationMs()) * time.Millisecond
-		if ballotLess(b, s.promised) || msg.GetCandidate() != b.GetCandidate() || d > a.maxLease {
-			return &shardlogpb.LeaseResponse{Promised: s.promised}
+		if ballotLess(b, s.promised) || msg.GetCandidate() != b.GetCandidate() || d > a.maxLease || !a.namesBoot(msg) {
+			return &shardlogpb.LeaseResponse{Promised: s.promised, Boot: a.boot}
 		}
 		s.promised = b
 		s.holder = msg.GetCandidate()
 		s.expires = now.Add(d)
-		return &shardlogpb.LeaseResponse{Ok: true, Promised: b}
+		return &shardlogpb.LeaseResponse{Ok: true, Promised: b, Boot: a.boot}
 	default:
-		return &shardlogpb.LeaseResponse{Promised: s.promised}
+		return &shardlogpb.LeaseResponse{Promised: s.promised, Boot: a.boot}
 	}
 }
 
@@ -138,10 +159,11 @@ type proposer struct {
 	n        int           // number of candidates
 	duration time.Duration // lease length requested
 
-	counter      uint64    // the highest ballot counter seen
-	round        *round    // the round in progress, if any
-	leaseUntil   time.Time // this candidate leads until then
-	blockedUntil time.Time // another candidate's lease was reported live until about then
+	counter      uint64            // the highest ballot counter seen
+	boots        map[uint32]uint64 // the latest boot each acceptor replied with
+	round        *round            // the round in progress, if any
+	leaseUntil   time.Time         // this candidate leads until then
+	blockedUntil time.Time         // another candidate's lease was reported live until about then
 }
 
 type round struct {
@@ -155,7 +177,7 @@ type round struct {
 }
 
 func newProposer(key shardKey, self uint32, n int, duration time.Duration) *proposer {
-	return &proposer{key: key, self: self, n: n, duration: duration}
+	return &proposer{key: key, self: self, n: n, duration: duration, boots: make(map[uint32]uint64)}
 }
 
 func (p *proposer) majority() int {
@@ -187,12 +209,21 @@ func (p *proposer) inProgress() bool {
 	return p.round != nil
 }
 
+// learnBoot records the acceptor's current boot from any reply, even a stale or
+// refusing one, or one that arrives after its round moved on
+func (p *proposer) learnBoot(from uint32, reply *shardlogpb.LeaseResponse) {
+	if boot := reply.GetBoot(); boot != 0 {
+		p.boots[from] = boot
+	}
+}
+
 // onReply handles from's reply, received at now, to msg. When the prepares of the
 // round reach a majority, it returns the proposal to send to every candidate.
 func (p *proposer) onReply(now time.Time, from uint32, msg *shardlogpb.LeaseMessage, reply *shardlogpb.LeaseResponse) *shardlogpb.LeaseMessage {
 	if c := reply.GetPromised().GetCounter(); c > p.counter {
 		p.counter = c
 	}
+	p.learnBoot(from, reply)
 	r := p.round
 	if r == nil || ballotLess(msg.GetBallot(), r.ballot) || ballotLess(r.ballot, msg.GetBallot()) ||
 		r.proposing != (msg.GetPhase() == shardlogpb.LeaseMessage_PROPOSE) || r.replied[from] {
@@ -209,6 +240,7 @@ func (p *proposer) onReply(now time.Time, from uint32, msg *shardlogpb.LeaseMess
 	if l := reply.GetLease(); l != nil && l.GetHolder() != p.self {
 		r.foreign = max(r.foreign, time.Duration(l.GetRemainingMs())*time.Millisecond)
 	}
+
 	r.ok++
 	if r.ok < p.majority() {
 		return nil
@@ -229,6 +261,8 @@ func (p *proposer) onReply(now time.Time, from uint32, msg *shardlogpb.LeaseMess
 			Ballot:     r.ballot,
 			Candidate:  p.self,
 			DurationMs: uint64(p.duration / time.Millisecond),
+			// accepted only by acceptors whose current boot it names
+			AcceptorBoots: maps.Clone(p.boots),
 		}
 	}
 	held := time.Duration(float64(p.duration.Truncate(time.Millisecond)) * (1 - leaseMargin))

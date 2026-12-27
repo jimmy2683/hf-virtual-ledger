@@ -1,0 +1,15 @@
+Model name:                              Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz
+Socket(s):                               2
+NUMA node0 CPU(s):                       0-13,28-41
+NUMA node1 CPU(s):                       14-27,42-55
+go1.27.0; code synced from the laptop at 2026-11-11T01:34:13+05:30, after the fixes VL-22 to VL-32 and the harness fixes
+host: vedan.iith.ac.in, 2 x Intel Xeon E5-2690 v4 (2 x 14 cores, 56 threads), 188 GiB; go1.27.0 linux/amd64
+started: 2026-11-11T01:34:13+05:30; lanes finished 04:31 (r2), 04:33 (r3), 04:37 (r1, after the CPU profiles)
+code: the laptop working tree (COMMIT 5f16a1f plus the uncommitted changes of auditlog Entries 24-41), copied with rsync.
+layout: as on 2026-11-10: three repetitions at the same time, one process each, on separate cores of socket 0:
+r1 on CPUs 0-3,28-31 (ports from 30000), r2 on 4-7,32-35 (31000), r3 on 8-11,36-39 (32000); ledgers and
+temporary files in /dev/shm. Socket 1 (CPUs 14-17,42-45) ran the two-machine network at the same time.
+changes against 2026-11-10: per-repetition seeds (VL_BENCH_SEED = 1000000 x rep, recorded in each result),
+the order of the configurations reversed on even repetitions, failed runs kept as *.failed.json (none), the
+gateway retry delay back at its default (1 s), percentiles by nearest rank plus op_latency_all (censored
+transfers included), failover commit hashes compared on every surviving peer.

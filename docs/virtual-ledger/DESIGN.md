@@ -27,6 +27,9 @@ is the reference for the implementation and for drafting the paper.
 11. [Paper notes](#11-paper-notes)
 12. [Implementation log](#12-implementation-log)
 13. [Evaluation against vanilla Fabric](#13-evaluation-against-vanilla-fabric)
+14. [Hardening after the code review (2026-11-09)](#14-hardening-after-the-code-review-2026-11-09)
+15. [Feature gating](#15-feature-gating)
+16. [Phase 7: Raft under the sequencer](#16-phase-7-raft-under-the-sequencer)
 
 ---
 
@@ -198,9 +201,12 @@ invocation, so there is no MERGE. Callees not known before simulation read commi
 
 ### R8. Range queries, rich queries, private data — Fits (conservative)
 
-A transaction that issues a range scan, rich query, private-data call, or metadata access on an
-overlay key is re-simulated without the overlay. Speculation covers only point reads and writes on
-public state.
+A transaction that issues a range scan, a rich query, or a metadata read or write
+(`GetStateMetadata`, `SetStateMetadata`, `DeleteStateMetadata`; writes since VL-24) in the
+shard's namespace is re-simulated without the overlay. Speculation covers only point reads and
+writes on public state. Private-data calls are not speculated: they read committed private state
+and are checked by ordinary MVCC, while the same transaction's public reads may still be
+speculative (the refinement recorded in the Phase 2 decisions).
 
 | Fact | Reference |
 | --- | --- |
@@ -219,7 +225,7 @@ public state.
 | 4 | R5 | Avoided | A child landing before its parent is invalidated |
 | 5 | R6 | Closed | No intra-block validation parallelism |
 | 6 | R6 | Closed | None |
-| 7 | R8 | Contained | No speculation for scan, rich-query or private-data transactions |
+| 7 | R8 | Contained | No speculation for scan or rich-query transactions; private data itself is never speculated |
 | 8 | R7 | Closed | Shard set must be known before simulation |
 | 9 | R2, R3 | Liveness only | A bad leader causes aborts |
 | 10 | Section 9 | Open | Implementation and benchmarks |
@@ -296,7 +302,9 @@ flowchart TD
   (`Capabilities().StorePvtDataOfInvalidTx()`, `gossip/privdata/coordinator.go`). It now also sets
   `ledger.CommitOptions.SpeculativeReads` on both of its `CommitLegacy` calls. MVCC applies the
   speculative rules only when that flag is set. Crash recovery (`CommitLostBlock`) does not run MVCC
-  (`doMVCCValidation=false`), so it needs no flag. The capability takes effect only together with
+  (`doMVCCValidation=false`). Since VL-17 it still passes the flag, read from the latest config
+  block at or before the recovered block (`kv_ledger.go` `speculativeReadsAt`), because last-writer
+  records follow the flag too. The capability takes effect only together with
   `V2_5`, so validation always runs on the v2.0 path.
 
 ### Phase 0: protobufs, capability, validation code
@@ -352,7 +360,7 @@ commit and `CommitLostBlock`; stock ledger tests pass.
 | Shared definitions | New package `core/ledger/speculative`: `Namespace = "_vl"`, `MarkerKey = "w"`, `MarkerValue = {1}`, `LastWriterKey`, `IsMarkerOnly`, `RecordsLastWriter`, `ValueHash` | `core/ledger/speculative/speculative.go` |
 | Record key | `lw/<namespace>/<key>`. Chaincode namespaces cannot contain `/`, so keys cannot collide; the `lw/` prefix keeps the CouchDB document ID from starting with `_` (CouchDB reserves those) | same |
 | Which writes get records | Value and metadata writes of a valid, marker-carrying transaction, in non-system namespaces (not starting with `_`) | `validation/types.go` `applyLastWriterRecords` |
-| Transaction's own `_vl` writes | Never applied to state, whatever their content (defence in depth against a bug in the dispatcher exemption). Upstream can never commit them, because no chaincode is defined for `_vl`, so this cannot cause divergence | `validation/types.go` `applyWriteSet` |
+| Transaction's own `_vl` writes | Not applied to state when the capability is on, whatever their content (defence in depth against a bug in the dispatcher exemption); with it off, no transaction writing `_vl` can be valid. Upstream can never commit them, because no chaincode is defined for `_vl`, so this cannot cause divergence | `validation/types.go` `applyWriteSet` |
 | Rule (b) last-writer check | The record's **version** must equal the key's current version, so a later writer without the marker invalidates the read even if it wrote the same value | `validation/spec_validator.go` |
 | Deletes | Rule (a) accepts a read of an in-block deletion (hash of the empty value). Rule (b) rejects reads of keys absent from state (conservative) | same |
 | Malformed reads | Both `version` and `spec` set, empty producer, or empty hash: `SPECULATIVE_READ_CONFLICT` | same |
@@ -389,7 +397,8 @@ transactions commit through Phase 1 rules on a single-org network.
    | `GetState`, `GetStateMultipleKeys` on a declared shard namespace | Overlay hit: return value, record `SpecRead`, cache. Miss: delegate |
    | Repeat read | Return cached value |
    | `SetState`, `DeleteState`, `SetStateMultipleKeys` | Delegate |
-   | Range scans, rich queries, private data, metadata on overlay keys | Mark tainted, delegate |
+   | Range scans, rich queries, metadata reads and writes in the shard namespace | Mark tainted, delegate |
+   | Private-data calls | Delegate (not tainted; see the Phase 2 refinement of R8) |
    | `GetTxSimulationResults` | Tainted: `ErrRetryWithoutOverlay`. Else inject sorted `SpecRead`s and the `_vl` marker |
 
 3. **Endorser hook** in `ProcessProposalSuccessfullyOrError` (`core/endorser/endorser.go:369-400`):
@@ -461,7 +470,7 @@ and WAL restart.
 | The log holds only entries that change views: `RESERVE` (and, from Phase 5, drops). `CONFIRM` is sequencer-side state for Phase 4's submitter, not a log entry | `Overlay` needs every log index to be an applied entry; confirmations do not change what an endorser reads |
 | Each sequencer start begins a new **epoch** (random 64-bit ID). Hints carry `epoch` and `index`; a replica that sees a new epoch discards its overlay and resubscribes from index 0; an endorser whose replica is in a different epoch refuses the hint | 3a keeps the log in memory. Without epochs, index *i* after a restart would name different content on different replicas: a liveness failure and a confusing one |
 | `Reserve` carries the client's **signed proposal and the first endorser's signed proposal response**, not separate read and write lists. The sequencer checks the proposal signature and the creator against the channel's `peer/Propose` ACL (Writers by default), that the transaction ID derives from the proposal, that the response's proposal hash matches, and that the endorsement signature is valid and from a channel member. Reads and writes are taken from the endorsed payload | A gateway cannot reserve under someone else's transaction ID or inject values that no endorser signed. Even if it could, commit-time hash checks would only abort the readers (liveness) |
-| Admission check: reject the reservation if any live `RESERVE` after the snapshot index *i* wrote a key that the transaction read in the shard's namespace | Early abort of a transaction that would fail at commit anyway |
+| Admission check: reject the reservation if any `RESERVE` after the snapshot index *i* (live or already resolved) wrote a key that the transaction read in the shard's namespace | Early abort of a transaction that would fail at commit anyway |
 | `Subscribe` requires a signed request whose creator satisfies the channel's `event/Block` ACL (Readers by default) | The log contains uncommitted values; only channel readers may see them |
 | Per-creator token-bucket rate limit on `Reserve` | Bounds how fast one identity can grow the overlay before Phase 5 expiry exists |
 | Disabled by default (`peer.shardLog.enabled: false`); one peer per shard is the sequencer, others replicate | No effect on peers that do not opt in |
@@ -475,8 +484,8 @@ and WAL restart.
 | Phase 2 interface change | Hints and `SpeculationViewProvider.ViewAt` now carry the epoch (`vl-shard-epoch`, required with `vl-shard-index`) | `core/endorser/speculation.go` |
 | Sequencer log | In memory, per shard. Admission keeps the latest reserving index per key, so the check is O(reads), not O(log). Duplicate transaction IDs are rejected. Only writes in the shard's own namespace enter the log | `log.go` |
 | Sequencer service | `CurrentIndex` requires a signed proposal that passes `peer/Propose`. `Reserve` runs the checks of the design table (ACL, transaction ID derivation, channel and chaincode match, response status, endorser membership and signature, proposal-hash binding), then the per-creator token bucket. `Subscribe` requires a signed envelope passing `event/Block`, for the same channel, with a timestamp within 15 minutes (replay bound). gRPC codes: `PermissionDenied`, `NotFound`, `Aborted` (admission conflict), `FailedPrecondition` (epoch), `AlreadyExists`, `ResourceExhausted` | `verify.go`, `sequencer.go`, `ratelimit.go` |
-| Epoch | Random non-zero 64-bit, new on every sequencer start; a subscriber from another epoch gets the log from index 1 | `sequencer.go` |
-| Replica | Applies entries strictly contiguously (a gap forces a resubscribe); an entry from a new epoch replaces the overlay; `ViewAt` waits for the epoch and the index, and fails if the epoch ends while waiting. Each subscription attempt has its own context, so an abandoned stream is torn down | `replica.go` |
+| Epoch | Random non-zero 64-bit, new on every sequencer start; a subscriber from another epoch gets a snapshot of the current epoch from index 0 | `sequencer.go` |
+| Replica | Counts as subscribed only once the leader has accepted the subscription (it sends the header `shardlog-subscription-accepted` first; VL-28). Applies entries strictly contiguously (a gap forces a resubscribe); an entry from a new epoch replaces the overlay; `ViewAt` waits for the epoch and the index, and fails if the epoch ends while waiting. Each subscription attempt has its own context, so an abandoned stream is torn down | `replica.go` |
 | Sources | `LocalSource` (sequencing peer's own endorser, in process) and `RemoteSource` (signed gRPC subscription) | `source.go` |
 | Peer wiring | `peer.shardLog.*` configuration, off by default; `Start` registers the service on the sequencing peer and replicates every configured shard on all participating peers; outbound TLS mirrors the Gateway (peer's TLS certificate as client certificate, sequencer root CA from configuration, required when TLS is on). The endorser's hash function is built exactly as the ledger's (`GetHash(SHA256Opts)` from the default crypto provider) | `peer.go`, `internal/peer/node/start.go`, `sampleconfig/core.yaml` |
 | Tests | Generated fakes for the two new interfaces created an import cycle with in-package tests, so small local stubs are used instead and no fake package is shipped | `*_test.go` |
@@ -656,9 +665,9 @@ on the log).
 | --- | --- |
 | **Replace Phase 3b** (Raft-replicated log) | 3b puts a quorum write and an fsync on every `Reserve`. That adds a round trip between sequencer peers to every transaction, which on a WAN is the latency cost we want to remove. It would protect state whose loss costs only aborts during a failover |
 | **One leader per shard, elected by a diskless quorum lease** (PaxosLease; Trencseni, Gazsó and Reinhardt). Candidates are the peers listed in a new `peer.shardLog.sequencers`. A candidate leads (channel, shard) while a majority of candidates have accepted its lease | At most one leader per shard at a time, without disk writes. It assumes only bounded clock-rate drift, not synchronised clocks. It tolerates *f* crashed candidates out of 2*f*+1, as the orderer's Raft does. Leases are renewed in the background, so there is no per-transaction cost |
-| **Lease protocol.** Per shard, each acceptor keeps a `promised` ballot and `accepted{ballot, holder, expires}`. `Prepare(b)` is promised if *b* > `promised`; the reply includes the accepted lease if it has not expired. `Propose(b, holder, L)` is accepted if *b* ≥ `promised`, with `expires` = now + *L*. The proposer starts its timer before sending `Propose` and leads until timer + *L*(1 − ε) once a majority has accepted. The leader renews every *L*/3 with a fresh ballot; its own unexpired lease does not block it. A starting acceptor refuses everything for *L*. Ballots are (counter, candidate index), and refusals teach the counter. Defaults: *L* = 5 s, which is the orderer's default election timeout (10 ticks of 500 ms in `sampleconfig/configtx.yaml`), and ε = 1% | The new proposer's majority overlaps the old lease's majority, so it learns of the lease and waits for it to expire. The holder's timer starts first, so its lease ends before any acceptor's. Waiting *L* after a start makes forgetting harmless: anything granted before a crash has expired |
+| **Lease protocol.** Per shard, each acceptor keeps a `promised` ballot and `accepted{ballot, holder, expires}`. `Prepare(b)` is promised if *b* > `promised`; the reply includes the accepted lease if it has not expired. `Propose(b, holder, L)` is accepted if *b* ≥ `promised`, with `expires` = now + *L*. The proposer starts its timer before sending `Propose` and leads until timer + *L*(1 − ε) once a majority has accepted. The leader renews every *L*/3 with a fresh ballot; its own unexpired lease does not block it. A starting acceptor refuses everything for *L*. Ballots are (counter, candidate index), and refusals teach the counter. Defaults: *L* = 5 s, which is the orderer's default election timeout (10 ticks of 500 ms in `sampleconfig/configtx.yaml`), and ε = 1% (a constant in `lease.go`; only *L* is configurable) | The new proposer's majority overlaps the old lease's majority, so it learns of the lease and waits for it to expire. The holder's timer starts first, so its lease ends before any acceptor's. Waiting *L* after a start makes forgetting harmless: anything granted before a crash has expired |
 | **A leader whose lease lapses stops at once.** It refuses `Reserve`, `Confirm` and `CurrentIndex` with a not-leader status and closes its `Subscribe` streams. Broadcasts already started may finish | No new leader can exist yet. For the next leader, a broadcast finished late is a write outside its log, which Phase 5 heals |
-| **Placement by rendezvous hashing** of (channel, shard) over the candidates. A candidate of rank *r* campaigns only when it sees no live lease, and only after *r* × 1 s. A higher-ranked candidate that returns does not take the shard back yet; moving it back after a quiet period is later work | Shards, and with them load and organisations, spread evenly over candidates. Capacity grows with the number of candidates. A failure moves only the failed candidate's shards |
+| **Placement by rendezvous hashing** of (channel, shard) over the candidates. A candidate of rank *r* campaigns only when it sees no live lease, and only after *r* × *L*/5 (1 s at the default *L*). A higher-ranked candidate that returns does not take the shard back yet; moving it back after a quiet period is later work | Shards, and with them load and organisations, spread evenly over candidates. Capacity grows with the number of candidates. A failure moves only the failed candidate's shards |
 | **Epochs stay random, one per tenure.** Replicas reset on an epoch change, as today | Epochs need no order: the old leader stops before a new one starts, and log contents never decide validity |
 | **Discovery.** A new `Leader(channel, shard)` RPC, answered by every candidate from its acceptor state. Gateways and replicas cache the leader and look it up again after a not-leader or transport error | Needs no configuration beyond the candidate list. A stale cache costs one retry |
 | **Cold takeover.** A new leader starts an empty log at its ledger height. Transactions of the old tenure that were already broadcast commit as usual and are writes outside the new log. Unconfirmed ones get `NotFound` from the new leader, and the Gateway broadcasts them itself (the existing fallback) | Simple, and correct by Phase 5. A warm takeover could come later: the new epoch would start with a `Snapshot` of the replica's pending reservations, so chains survive |
@@ -694,7 +703,10 @@ chaincodes, which it already is: it is opt-in per chaincode.
   (about 2 150 tps on 16 cores). Splitting a chaincode into key-range shards would remove the
   bound, but a transaction that spans ranges would fall back to stock Fabric.
 - **Crash-tolerant, not Byzantine.** A malicious leader can refuse or delay its shards'
-  transactions: they fall back to stock Fabric, so it can slow them but not block them. It also
+  transactions: they fall back to stock Fabric, so it can slow them but not block them. (Until
+  2026-11-09 this did not hold for a leader that sends different entries to different replicas:
+  the endorsements then disagreed and the Gateway did not fall back. It now does; see section 14,
+  VL-03.) It also
   sees them before they are ordered, as orderers do. Placement spreads this power across
   organisations but does not remove it. Byzantine tolerance would need quorum-certified log
   entries, which is out of scope.
@@ -715,7 +727,7 @@ chaincodes, which it already is: it is opt-in per chaincode.
 - **6c. Evaluation:**
   - goodput per second across a leader kill;
   - two shards on two leaders against one leader;
-  - latency with an injected round-trip delay of 0, 20, 50 and 100 ms between peers.
+  - (an injected round-trip delay was also planned and run; its results are withdrawn, see below).
 
 **Phase 6 as implemented** (`internal/peer/shardlog/`, unless noted):
 
@@ -904,7 +916,7 @@ no ordered submission, no rule b); latency and failover cost. Workloads: Smallba
 | 2026-10-30 | 6a | Lease protocol (acceptor, proposer), election loop, signed `ShardLease` service, leased sequencer slots; see "Phase 6 as implemented" | **Gate passed.** `TestLeaseNeverHasTwoLeaders`: 2 000 simulated runs (1 000 each with 3 and 5 candidates; 10 simulated minutes each, about 333 hours in all) with crashes and restarts, 5% message loss, 1% duplicates, 2% of messages delayed up to two leases, clock offsets up to an hour and rates within ±0.4%. **No instant with two leaders**, across 168 809 changes of leader and 15 281 crashes of a leader; a leader existed 93.6% (3) and 96.4% (5) of the time. Negative controls with the same checker: proposers that ignore reported leases (rule 1) fail in 1 000 of 1 000 runs, acceptors without the restart wait (rule 3) in 399, and clock drift of ±10% (beyond the margin, rule 2) in 130. Election tests over an in-memory network that signs and verifies every message, sampled every 2 ms for two sequencers serving one shard (none seen): preferred candidates elected and renewed in the same epoch; failover in 715 ms with a 500 ms lease; the old leader's subscription ends; no hand-back after a restart; no leader without a majority; 11 rejection cases for lease messages. 20 repetitions with `-race` |
 | 2026-10-30 | 6b | Router, epoch announcement by snapshot, index 0 in any epoch, local position with read-your-reservations, Gateway fallbacks, configuration | `TestStartWithCandidates`: three peers' shard logs over gRPC elect a leader; a follower reserves through it at its own replica's position; after the leader stops, a new one leads in 700 ms (500 ms lease) and the replicas learn its epoch from its empty log. Gateway: retry without speculation only for the new marker, `Confirm` fallback codes. **Integration:** the 7 existing specs (fixed sequencer) and a new failover spec pass (8 of 8). Failover spec: four peers, three candidates; a five-transaction chain through the follower's gateway commits valid; the leader is killed with SIGKILL; a new leader is seen after 3.1 s, 2.0 s and 3.1 s in three runs (2 s lease); a client submitting one transaction at a time meanwhile commits 401, 455 and 409 valid with **no endorsement or submit errors and no invalid transaction**; chains commit valid again with the new leader and through the restarted peer, which does not take the shard back; balances and commit hashes agree on every running peer. Regression with `-race`: 17 packages with tests (endorser, peer, gateway, speculative); golangci-lint on all touched packages: 0 issues |
 | 2026-10-30 | 6b | **The failover benchmark found a stall**, introduced by the local position: for the 5 s until the new leader, goodput was zero. Fix: speculate only while the local replica is subscribed to a leader (see "Phase 6 as implemented") | Smoke rerun: 7–14 tps during the window instead of 0. Unit test of the subscription flag; integration suite 8 of 8 again; gateway and endorser regression with `-race`; lint clean |
-| 2026-10-30 | 6c | Evaluation: the matrix and capacity with the Virtual Ledger off, on with the fixed sequencer, and on with elected leaders (3 repetitions each); the failover benchmark (3 repetitions each); delays between nodes of 0–100 ms round trip in a network namespace (`VL_BENCH_DELAY`, 2 repetitions). See section 13, "Phase 6 evaluation" | 119 workload runs, 116 712 balances, all correct. Elected = fixed within noise; capacity 0.93×; a leader crash costs the speed-up for 5.5 ± 1.1 s (5 s lease) and nothing else; contention gains 9.1× to 4.4× from a 0 to 100 ms round trip |
+| 2026-10-30 | 6c | Evaluation: the matrix and capacity with the Virtual Ledger off, on with the fixed sequencer, and on with elected leaders (3 repetitions each); the failover benchmark (3 repetitions each); delays between nodes of 0–100 ms round trip in a network namespace (`VL_BENCH_DELAY`, 2 repetitions; withdrawn since, as simulated latency). See section 13, "Phase 6 evaluation" | 119 workload runs, 116 712 balances, all correct. Elected = fixed within noise; capacity 0.93×; a leader crash costs the speed-up for 5.5 ± 1.1 s (5 s lease) and nothing else; contention gains 9.1× to 4.4× from a 0 to 100 ms round trip |
 
 ## 13. Evaluation against vanilla Fabric
 
@@ -1151,10 +1163,9 @@ client's envelope in `Confirm`.
   only.
 - Run the sequencer on a peer that does not also endorse, or one per shard.
 
-### Phase 6 evaluation (2026-10-30): elected leaders, failover, network delay
+### Phase 6 evaluation (2026-10-30): elected leaders, failover
 
-Configurations: this branch at `aff4b5a44` (the delay runs at `05a76c88a`, which changes only the
-benchmark) with the Virtual Ledger off (`branch-vanilla`), on with the fixed sequencer of Phase 3a
+Configurations: this branch at `aff4b5a44` with the Virtual Ledger off (`branch-vanilla`), on with the fixed sequencer of Phase 3a
 (`branch-vl`), and on with leaders elected among both peers (`branch-vl-leased`, two candidates).
 Raw results: `docs/virtual-ledger/results/2026-10-30-phase6/`. All three configurations now
 take the position from the local replica.
@@ -1202,21 +1213,10 @@ rate, then returns to full speed. There were no `SPECULATIVE_READ_CONFLICT` comm
 Over the whole minute, crash included, the elected configuration committed 4.6× as much as
 vanilla (54.2 against 11.7 tps).
 
-**Delay between nodes** (`VL_BENCH_DELAY` in a network namespace of its own; every packet to or
-from a peer's or the orderer's service port is delayed, so the clients are also one round trip from
-their gateways; fixed sequencer on Org1, whose clients therefore reach it without delay while
-Org2's do not; 64 clients; 2 repetitions):
-
-| hot | round trip | vanilla (tps) | vl (tps) | vl / vanilla | transaction mean, vanilla → vl (ms) | endorse mean (ms) | submit mean (ms) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 4096 | 0 ms | 111.7 | 113.1 | 1.01× | 553 → 555 | 38.0 → 38.9 | 8.4 → 10.1 |
-| 4096 | 20 ms | 95.1 | 98.1 | 1.03× | 644 → 646 | 73.8 → 85.7 | 45.2 → 55.2 |
-| 4096 | 50 ms | 76.4 | 78.9 | 1.03× | 797 → 794 | 152.0 → 177.0 | 109.7 → 131.5 |
-| 4096 | 100 ms | 57.9 | 60.8 | 1.05× | 1049 → 1018 | 281.5 → 314.9 | 217.4 → 255.6 |
-| 16 | 0 ms | 12.4 | 113.1 | 9.11× | 539 → 472 | 32.7 → 9.9 | 6.2 → 2.4 |
-| 16 | 20 ms | 10.8 | 89.3 | 8.30× | 636 → 404 | 66.1 → 58.5 | 44.9 → 51.2 |
-| 16 | 50 ms | 8.9 | 51.1 | 5.72× | 785 → 513 | 142.1 → 124.5 | 111.0 → 119.1 |
-| 16 | 100 ms | 6.5 | 28.8 | 4.42× | 1035 → 733 | 274.5 → 232.1 | 213.8 → 231.4 |
+**Delay runs withdrawn.** This evaluation also delayed every packet to or from a peer or the orderer
+in software (`tc netem` on the loopback device). That latency was simulated, so its results are
+withdrawn, and so is the harness option that added it; real distance between organisations is
+measured with each organisation's nodes on its own machine (section 16, experiments 18-20).
 
 **Findings:**
 
@@ -1226,22 +1226,10 @@ Org2's do not; 64 clients; 2 repetitions):
    the shard runs at stock Fabric's rate: the Gateway endorses without speculation while its
    replica has no leader. This needed the fix found by this benchmark (see "Phase 6 as
    implemented"); before it, goodput was zero for the gap.
-3. **Without contention, the extra round trip is visible per call but not end to end.** At a
-   100 ms round trip, endorsement takes 33 ms longer on average, about one round trip for the half
-   of the clients whose gateway is not on the leader's peer, and submission takes 38 ms longer
-   (the relay through the leader). With 500 ms blocks, the wait for the block absorbs both, so
-   transaction latency is unchanged and goodput is 1–5% higher (fewer MVCC conflicts). With
-   shorter batch timeouts, or blocks cut by size, the extra round trip would show.
-4. **Under contention the gain shrinks with distance but stays large:** 9.1× at 0 ms, 8.3× at
-   20 ms, 5.7× at 50 ms and 4.4× at 100 ms. A hot key's chain grows by about one link per
-   endorsement round (finding 6 of the first evaluation), and a round takes longer when nodes are
-   farther apart. The 99th percentile of a transfer, retries included, rises to 11.4 s at 100 ms
-   against vanilla's 25.4 s.
-5. **Not measured:**
+3. **Not measured:**
    - shards on different leaders running in parallel: on one host the CPU is shared, so spreading
      shards cannot raise throughput here (placement itself is tested in `TestPreferenceSpreadsShards`);
-   - more than two organisations;
-   - a delay model with links of different lengths.
+   - more than two organisations.
 
 **Reproducing:**
 
@@ -1249,7 +1237,235 @@ Org2's do not; 64 clients; 2 repetitions):
 # matrix and capacity: VL_BENCH_MODE=vanilla | vl | vl-leased, as in the first evaluation
 # failover
 VL_BENCH_FAILOVER=1 VL_BENCH_MODE=vl-leased VL_BENCH_OUT=... ginkgo ./integration/vlbench
-# delay: each run in a network namespace with a non-loopback interface (the peer needs one)
-unshare -rn sh -c 'ip link set lo up && ip link add vl0 type dummy && ip addr add 10.213.0.1/24 dev vl0 && ip link set vl0 up && VL_BENCH_MODE=vl VL_BENCH_DELAY=25ms VL_BENCH_WORKLOADS="hot=4096,clients=64;hot=16,clients=64" ginkgo ./integration/vlbench'
 python3 scripts/vl_bench_analyze.py <dir>; python3 scripts/vl_failover_analyze.py <dir>
 ```
+
+## 14. Hardening after the code review (2026-11-09)
+
+A re-verification of the implementation found thirteen issues (`issues.md` at the workspace root,
+VL-01 to VL-13). None could make honest peers commit inconsistent state; they concerned trust
+boundaries, resources and liveness. Each was fixed with a regression test that fails on the code
+before the fix; the record of every change and of the re-verification after it is `auditlog.md`
+(append-only).
+
+| Issue | Was | Now | Where |
+| --- | --- | --- | --- |
+| VL-01 | `Reserve` accepted one endorsement by any channel member, a client included | every endorsement must come from a peer (`PEER` role, needs NodeOUs) and together satisfy the chaincode's `_lifecycle` endorsement policy, evaluated as VSCC does; the Gateway sends all endorsements (`ReserveRequest.endorsements`) | `shardlog/verify.go`, `policy.go`; `peer/node/start.go` |
+| VL-02 | any caller of the endorser could read the overlay by setting the hint metadata | hints are signed by the Gateway's peer over the proposal hash, epoch, index and submit intent (`vl-hint-signer-bin`, `vl-hint-signature-bin`); endorsers speculate only for a valid peer signature | `core/endorser/speculation.go`, `shardlog/hint.go`, `gateway/speculation.go` |
+| VL-03 | replicas that disagreed made every endorsement fail | a payload mismatch with speculation is endorsed again without it | `gateway/endorse.go` |
+| VL-04 | memory bounded by reservation count only | per reservation 1 MiB and 10 000 keys; per shard log 256 MiB retained | `shardlog/log.go`, `sequencer.go` |
+| VL-05 | any peer of a candidate's MSP could speak as the candidate | `signCertFile` pins a candidate to its signing certificate | `shardlog/election.go`, `peer.go` |
+| VL-06 | negative configuration values silently disabled bounds | every value must be positive; the peer refuses to start otherwise | `shardlog/peer.go`, `sequencer.go` |
+| VL-07 | parent-before-child order best-effort on BFT | opt-in `bftParentOrdering: committed` holds a child until its parent commits (default unchanged) | `shardlog/confirm.go`; `gateway.PreservesOrder` |
+| VL-08 | every reservation conflict went back to the client, which often re-endorsed at a stale position | the sequencer reports the conflicting position; the Gateway waits for its replica to reach it and endorses again, at most twice (`peer.shardLog.reserveConflictRetries`, default 2; 0 returns every conflict) | `shardlog/log.go`, `gateway.go`; `gateway/endorse.go` |
+| VL-09 | the endorser's wait ignored request cancellation | the wait ends with the request | `core/endorser` |
+| VL-10 | unbounded streams; signatures verified with no bound | at most 512 verifying requests at once (refused before any verification), oversized requests refused unverified, at most 1024 streams and 64 per identity | `shardlog/admission.go` |
+| VL-11 | a transaction ID reused after the horizon was reserved again | the ledger's transaction index is checked at `Reserve` | `shardlog/sequencer.go`; `start.go` |
+| VL-12 | a view could change when a horizon passed it | views pin what they can see until released; the endorser releases them | `core/ledger/speculative/overlay.go` |
+| VL-13 | a replayed `PROPOSE` gave a restarted acceptor a phantom lease | acceptors choose a random boot and accept only proposals naming it | `shardlog/lease.go` |
+
+Re-verification on 2026-11-09 found VL-14 (a replica registered its shard asynchronously, so an
+early endorsement was refused; shards are now registered before replication starts). An
+independent review on 2026-11-10 found seven more, VL-15 to VL-21, fixed the same way:
+
+| Issue | Was | Now | Where |
+| --- | --- | --- | --- |
+| VL-15 | `KVRead.spec` was a typed message: a field 3 that does not decode made this build reject (or, in a private write set, panic on) a transaction that an upstream peer commits | `bytes spec = 3` holding a serialized `SpecRead` (identical on the wire), decoded only where speculative reads are in effect; one that does not decode is a `SPECULATIVE_READ_CONFLICT` | `fabric-protos-vl/.../kv_rwset.proto`, `rwsetutil`, `spec_validator.go`, `shardlog/verify.go` |
+| VL-16 | a result simulated on committed state (taint fallback, or speculation off) was reserved; its readers all aborted | the Gateway reserves only a speculative result (marker or speculative read); the sequencer refuses the rest | `gateway/speculation.go`, `shardlog/verify.go`, `speculative.Speculated` |
+| VL-17 | the reserved namespace was special even without the capability; a V1.x channel can make a `_vl` write valid | both the skip of `_vl` writes and the last-writer records follow the capability, in live commit and in recovery (read from the config block) | `validation/types.go`, `validator.go`, `kvledger/kv_ledger.go`, `txmgr` |
+| VL-18 | a `Confirm` failure other than NotFound or Unavailable failed `Submit` | only Aborted (a dropped reservation) does; every other failure is broadcast as stock Fabric would | `shardlog/gateway.go` |
+| VL-19 | releasing any view rescanned every resolved producer under the overlay's write lock | only the release of a view below the horizon collects | `core/ledger/speculative/overlay.go` |
+| VL-20 | shard-log client connections had no keepalive options (10 s pings; peers enforce 60 s and close the stream) | the peer's own client keepalive (`peer.keepalive.client.*`) | `shardlog/peer.go` |
+| VL-21 | the lease RPC verified signatures without a bound | a bound of its own, separate from the sequencer's | `shardlog/election.go` |
+
+**New configuration** (`peer.shardLog`, documented in `sampleconfig/core.yaml`):
+`maxReservationBytes`, `maxReservationKeys`, `maxRetainedBytes`, `bftParentOrdering`,
+`maxConcurrentRequests`, `maxSubscriptions`, `maxSubscriptionsPerIdentity`,
+`reserveConflictRetries`, and `candidates[].signCertFile`.
+
+**Wire changes:** `ReserveRequest.endorsements` (6); `LeaseMessage.acceptor_boots` (7);
+`LeaseResponse.boot` (4); two binary gRPC metadata keys for signed hints; a `Position` status
+detail on an admission conflict. Peers of different builds in one deployment are not supported:
+an endorser of this build refuses unsigned hints, and an acceptor refuses proposals that do not
+name its boot.
+
+**Not established here:** the integration suites (`integration/speculative`, `integration/vlbench`)
+and SmartBFT ordering need Docker and were not run after these changes; the effect of VL-08 on
+goodput under extreme contention is unmeasured.
+
+## 15. Feature gating
+
+The Virtual Ledger has two switches, and with either off the corresponding code paths are stock
+Fabric's. A line-by-line audit against upstream `fa3476f84` (23 changed files, 24 new files, all new
+ones in Virtual Ledger packages) classified every change; it found one leak, now fixed (below).
+
+| Switch | Scope | Turns on | Off means |
+| --- | --- | --- | --- |
+| `peer.shardLog.enabled` / `CORE_PEER_SHARDLOG_ENABLED` | one peer | the shard log (sequencer, replicas, lease election), the endorser's speculation, the Gateway's speculative endorse and submit paths | `shardlog.Start` is not called; `Endorser.Speculation` is nil and hint metadata is not even read; the Gateway calls stock `endorse` directly, `submitReserved` returns at once, and the in-process endorser adapter passes requests through untouched |
+| capability `VL_SPECULATIVE_READS` (with `V2_5`) | one channel | rules (a) and (b), the `_vl` marker in the validation dispatcher, last-writer records | validation is stock MVCC; a read carrying the new field is validated as a stock read |
+
+**Why validation follows the channel, not the environment.** Every peer of a channel must
+validate every block identically; a per-peer switch on validation would fork the ledger. A peer
+with `CORE_PEER_SHARDLOG_ENABLED=false` on a channel with the capability still validates other
+peers' speculative reads correctly; it just does not speculate itself. Its endorsements, however,
+carry no `_vl` marker, so a Gateway that pins hints to it gets endorsements that do not match and
+endorses the transaction again as stock Fabric (two endorsement rounds and a warning). Since VL-23
+the Gateway then pauses speculation on that shard (1 s, doubling to 30 s on further fallbacks,
+ended by a successful speculative endorsement), so only the first transaction of each pause pays
+for two rounds. Every endorser of a shard's chaincode should still have the switch on, or the shard
+runs as stock Fabric most of the time.
+
+**Last-writer records follow the same flag.** Since VL-17 they are written only when the block's
+capability flag is on (`validator.go`), and crash recovery passes the flag read from the latest
+config block at or before each recovered block (`kv_ledger.go` `speculativeReadsAt`), so recovery
+rebuilds the same records. That lookup is the one place where the off path does extra work: during
+recovery it reads each block's config block even when the capability is off.
+
+**The leak the audit found:** `ProcessProposal` parsed the hint metadata even with speculation off,
+so a malformed `vl-shard-index` sent to a peer without the Virtual Ledger failed the proposal, where
+stock Fabric ignores unknown metadata. Hints are now read only when speculation is enabled
+(`TestHintsIgnoredWhenSpeculationIsOff`). The Gateway's adapter and its endorse loop were
+behaviour-neutral when off but now skip the Virtual Ledger code explicitly.
+
+**From the environment.** The peer binary reads `CORE_`-prefixed variables over `core.yaml`, so the
+feature is switched per peer with `CORE_PEER_SHARDLOG_ENABLED`; the shard list, a map in
+`core.yaml`, can be given as `CORE_PEER_SHARDLOG_SHARDS="mychannel=bank,token;other=cc"`
+(`TestEnvironmentSwitchesTheFeature`).
+
+
+## 16. Phase 7: Raft under the sequencer
+
+The third leadership mode (`peer.shardLog.raft.enabled`, with `peer.shardLog.candidates`). The
+candidates of a shard form a Raft group (etcd `raft/v3`, already vendored for the orderer) that
+replicates the sequencer's **commands**; every member applies the committed commands, in Raft log
+order, to its own copy of the shard log. The Raft leader is the shard's sequencer. The other two
+modes are unchanged. This implements the plan of issues R-01 to R-17 (`issues.md`, section 3);
+the table says where each issue went.
+
+| Mode | What is agreed | What survives a leader crash |
+| --- | --- | --- |
+| Fixed sequencer | nothing | nothing |
+| Elected leader (leases) | who leads | nothing in the log: a new epoch, replicas reset, in-flight chains abort |
+| **Raft** | every change to the log | the log, its epoch, pending reservations and the outcome cursor |
+
+**State machine (R-02, R-03, R-05, R-07).** The commands (`RaftCommand` in `shardlog.proto`) are
+`Init{epoch, from_block}`, `Reserve{snapshot, tx, writes, reads, parents, creator_hash, prp_hash}`,
+`Drop{tx_ids}`, `Resolve{block, outcomes}` and `Horizon{index}`. The admission check runs when a
+`Reserve` is applied (`admitLocked`, shared with the other modes), against the log as it is then,
+so every member decides alike; a refused reservation appends nothing, so shard-log indices count
+accepted entries and never expose Raft indices. Applying reads no clock (except to start the
+leader-local timers of a new reservation, which never reach the log), no ledger and no map order.
+What only the leader can decide from its clock or ledger becomes a command: expiry (`expireRoots`
+then `Drop`), the horizon (`horizonCandidate` then `Horizon`) and block outcomes (`Resolve`, read
+from the leader's ledger). A `Reserve` carries the hash of the creator and of the proposal response
+payload, so a new leader can check a `Confirm`; the entry subscribers receive is the unchanged
+`Reserve{tx_id, writes}`. `Resolve` advances a replicated "next block" cursor, so a new leader reads
+outcomes from where the log left off, including blocks committed while it was a follower; reading
+a block twice changes nothing.
+
+**Epoch (R-04).** The group's first leader proposes `Init` with a random epoch; only the first one
+applies, and it is in the Raft log, so it survives every restart. It changes only if every member
+loses its state. Replicas therefore never reset on a leader change.
+
+**Durability (R-08), snapshots (R-09).** Option (a): an etcd write-ahead log and snapshot files per
+shard under `peer.shardLog.raft.dataDir`, saved and synced before Raft may act on them, as the
+orderer does (`raftstorage.go` follows `orderer/consensus/etcdraft/storage.go`; the peer still does
+not import the orderer). Every `snapshotEntries` applied entries (default 10 000) a member stores
+its whole applied log (`RaftState`: entries, carried reservations, reservation states, last writers,
+horizon, cursor) and compacts Raft's log; a member far behind receives that snapshot. The replica
+snapshot that subscribers receive is unchanged and separate.
+
+**Transport and membership (R-10, R-11).** A `ShardRaft.Step` client stream per group and member.
+It opens with a handshake signed by the sending peer, checked like a lease message (channel
+member, peer role, the candidate's MSP and pinned certificate, a fresh timestamp) and bound to the
+SHA-256 of the connection's TLS client certificate; every message on the stream must then be from
+and to the members the handshake names. The handshake carries a cluster ID, the hash of the shard,
+the candidate list with pinned certificates, and the log bounds the admission check depends on
+(`maxLiveReservations`, `maxRetainedBytes`): members configured differently refuse each other, and
+keep their data in different directories. Membership is static; changing the candidates makes a new
+group, with a new epoch. Queues are bounded; a full queue drops the message, which Raft resends.
+
+**Leadership (R-12, R-13, R-14, R-16).** One group per shard; `CheckQuorum` (a leader cut off from
+a majority steps down and answers `Unavailable` at once) and `PreVote`; proposals are not forwarded.
+Tick and election timeout are configurable (default 100 ms and 10 ticks). A new leader serves only
+after it has applied the empty entry of its own term, so everything committed before is applied;
+`Reserve` returns once its command is applied on the leader, and the Gateway still waits for its
+local replica. While no leader is known, a member's subscriptions end, its replica reports itself
+unsubscribed, and the Gateway endorses without speculation, as in the other modes. Raft elects at
+random, so the rendezvous placement of the lease mode is not kept (no leadership transfer is done).
+
+**Failover rules (R-06).** Confirmations, submissions and ordering-service acknowledgements are not
+replicated. A new leader marks every pending reservation inherited and restarts its timers; a child
+does not wait for an inherited parent's submission; the parent's client retries its `Confirm` at the
+new leader (the router retries once on `Unavailable`), which submits it again if needed; a second
+copy at the orderer is rejected as `DUPLICATE_TXID`.
+
+**Followers serve reads (R-15).** A member's replica reads its own applied log, whoever leads; a
+peer that is not a member subscribes to the leader as before, and a new leader's stream continues at
+the same position.
+
+**Trust (R-17).** Raft tolerates crashes, not malicious members. A malicious leader can still make
+transactions abort, or degrade the shard to stock Fabric (VL-03), as in the other modes; it cannot
+make the ledger inconsistent, since validity is decided at commit.
+
+**Tests.** `raftstate_test.go`: 40 random command sequences applied on two logs at different clocks
+give identical states and entries, and a log restored from a snapshot of the first half then given
+the second ends identical (the phase 7a gate). `raft_test.go` (in-memory network): replication,
+warm failover in the middle of a chain, a partitioned leader stepping down, no leader without a
+majority, restart from disk keeping the epoch and never reusing an index, catch-up from a snapshot,
+outcomes resolved across leaders, and a fault-injection run (5 members, random crashes, restarts
+and partitions, snapshots every 25 entries; about 800 reservations granted per run) in which no two
+members ever hold different entries at one position and no index is granted twice (the phase 7b
+gate). `rafttransport_test.go`: the handshake checks with real MSP identities, and a group over real
+gRPC streams. `raftsequencer_test.go`: three sequencers in Raft mode; the follower serves its log,
+the new leader confirms a child before its inherited parent, checks a `Confirm` against the
+replicated payload hash, and replicates expiry.
+
+**Evaluation (phase 7d).** Full tables, graphs and tests: `results/experimentlist.pdf`, experiments 14-16 and 18-20 (17, which added a
+simulated delay, is withdrawn).
+
+| | One machine (14-16, logs in memory) | Two machines (18-20, real disks, no added delay) |
+| --- | --- | --- |
+| Steady state, 40% dependency | Raft 99.5-99.7% of the lease mode's throughput | Raft 41.8, lease 40.5, stock 12.8 tx/s (Raft vs lease not significant) |
+| Contention, 2 hot accounts / 64 clients | Raft 32.6 vs lease 37.2 transfers/s (88%, significant) | Raft 11.8, lease 16.8, stock 1.3 (Raft vs lease not significant: Wi-Fi spread) |
+| Leader failover: new leader serves after | Raft 0.9-1.7 s, lease 6.2-7.6 s | Raft 0.9-1.8 s, lease 4.7-7.0 s (significant) |
+
+Decision: Raft is kept as a mode, not as a replacement. It shortens failover to about one election timeout and
+removes the clock assumption, and is level with the lease in steady state; it costs throughput on a hot key's chain,
+because every reservation waits for a majority. Every run of both campaigns passed
+its balance, conservation and commit-hash checks.
+
+**Two-machine harness.** `integration/vlbench/distributed_test.go` places any node on a second machine
+(`VL_DIST_*`; see `DISTRIBUTED_TESTING.md`) and `scripts/vl_distributed_campaign.sh` runs experiments 18-20.
+
+## 17. Four machines: every node on its own machine's address (2026-11-12)
+
+**Harness.** `nwo.Network.Hosts` maps each node to its machine's address; the generated `core.yaml`,
+`orderer.yaml`, `configtx.yaml` (anchor peers, orderer endpoints, consenters) and TLS certificates use it (unset,
+everything stays on 127.0.0.1). `distributed_test.go` takes `VL_DIST_HOSTS` (any number of machines) and starts
+each node there over SSH; nodes and clients connect directly, with no forwarded ports. A shared build server and
+hard-linked binaries serve parallel runs; `VL_DIST_WAL_SEGMENT_MB` sets the orderers' etcd WAL segment size
+(`FABRIC_ETCDRAFT_WAL_SEGMENT_MB`, `orderer/consensus/etcdraft/storage.go`); `waitConverged` makes every balance
+check wait for every peer to reach the highest block. `scripts/vl_four_machine_campaign.py` runs the experiment
+list in parallel lanes; `vl_four_machine_analyze.py`, `vl_compare_campaigns.py` and `vl_orderer_lag.py` analyse it.
+
+**Results (campaign 2026-11-12-four-machine, 165 runs, 5 repetitions, all 730 points correct).** Org1 on vedan,
+Org2 on varuna, a third orderer on ocs, clients on the laptop. The proposal's advantage matches the one- and
+two-machine campaigns (3.2x stock Fabric at 40% dependency and 10 000 transactions; 9.7x and 22.6x goodput at 16
+and 2 hot accounts; Raft takeover 1.3-1.6 s against the lease's 5.0-7.0 s); absolute throughput is mostly 2-14%
+below one machine's. Details per experiment are in the proposal's experiment chapter and `docs/results.md`.
+
+**Flaw.** The orderer on ocs, shared by 16 networks on 4 CPUs, fell behind (median 0.08 s, up to 7.6 s), and
+peers that happened to fetch blocks from it committed late; that explains the fixed sequencer's erratic
+repetitions, a lease failover that stayed slow and several outliers (issues EVAL-01 to EVAL-03). The campaign is
+to be run again without ocs.
+
+## 18. Towards the cloud evaluation (2026-12-14)
+
+The harness now runs three organisations (`VL_ORGS=3`: Org3 endorses every transaction, hosts a gateway and its
+peers are sequencer candidates; Fabric's three-organisation test network had to get Org3's node OUs, without which
+no policy naming `Org3MSP.peer` can be met), open-loop load (Poisson arrivals at a fixed rate, the same for every
+system, a cap on transfers in flight and dropped arrivals counted), and stock Fabric clients with exponential
+backoff. The campaign driver reads its machines from a file, runs one network at a time in a seeded random order,
+and `PRESET=icdcs` selects the plan in `ICDCS_PLAN.md`; `scripts/vl_cloud_prepare.sh` checks new machines. Checked
+on one machine; not yet measured in a campaign. See `DISTRIBUTED_TESTING.md`.

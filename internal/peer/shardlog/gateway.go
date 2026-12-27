@@ -47,6 +47,7 @@ type GatewayShardLog struct {
 	replica *Replica // this peer's replica, which gives the position to simulate at
 	shards  map[shardKey]bool
 	enabled func(channelID string) bool
+	signer  Signer // signs speculation hints
 }
 
 // IsShard reports whether chaincode is a speculated shard on channel
@@ -82,39 +83,72 @@ func (g *GatewayShardLog) CurrentPosition(ctx context.Context, channel, shard st
 // apply the new reservation
 const reserveVisibleTimeout = time.Second
 
-// Reserve reserves an endorsed transaction simulated at (epoch, index). It returns
-// once this peer's replica has applied the reservation (or after a bound), so
-// that the next proposal through this gateway, which is simulated at the
-// replica's position, sees it.
-func (g *GatewayShardLog) Reserve(ctx context.Context, channel, shard string, epoch, index uint64, signedProposal, proposalResponse []byte) error {
+// Reserve reserves an endorsed transaction simulated at (epoch, index), with all
+// of its endorsements (marshaled peer.Endorsement). It returns once this peer's
+// replica has applied the reservation (or after a bound), so that the next
+// proposal through this gateway, which is simulated at the replica's position,
+// sees it.
+func (g *GatewayShardLog) Reserve(ctx context.Context, channel, shard string, epoch, index uint64, signedProposal, proposalResponse []byte, endorsements [][]byte) error {
 	resp, err := g.client.Reserve(ctx, &shardlogpb.ReserveRequest{
 		Channel:          channel,
 		Shard:            shard,
 		Snapshot:         &shardlogpb.Position{Epoch: epoch, Index: index},
 		SignedProposal:   signedProposal,
 		ProposalResponse: proposalResponse,
+		Endorsements:     endorsements,
 	})
-	if err == nil && g.replica != nil {
+	if g.replica == nil {
+		return err
+	}
+	visible := resp.GetPosition()
+	if err != nil {
+		// an admission conflict tells where the conflicting reservation is: wait
+		// until this peer's replica has it, so that the transaction, endorsed again
+		// at the replica's position, sees it instead of conflicting once more
+		visible = conflictPosition(err)
+	}
+	if visible != nil {
 		waitCtx, cancel := context.WithTimeout(ctx, reserveVisibleTimeout)
 		defer cancel()
-		g.replica.waitApplied(waitCtx, channel, shard, resp.GetPosition())
+		g.replica.waitApplied(waitCtx, channel, shard, visible)
 	}
 	return err
 }
 
-// Confirm submits a reserved transaction through the sequencer. It returns false,
-// with no error, when the gateway must submit the transaction as usual: it was not
-// reserved (or not with the current leader), or the leader cannot be reached. If
-// the leader did broadcast it, the second copy is rejected as DUPLICATE_TXID and
-// the transaction's status is that of the first.
+// Confirm submits a reserved transaction through the sequencer. It returns an
+// error only when the sequencer dropped the reservation (Aborted: a transaction it
+// read from failed, so it cannot commit). In every other failure it returns false,
+// with no error, and the gateway submits the transaction as usual, as stock Fabric
+// would: it was not reserved (or not with the current leader), the leader cannot
+// be reached, is overloaded or timed out, or refused the envelope. If the leader
+// did broadcast it, the second copy is rejected as DUPLICATE_TXID and the
+// transaction's status is that of the first.
 func (g *GatewayShardLog) Confirm(ctx context.Context, channel, shard string, envelope []byte) (bool, error) {
 	_, err := g.client.Confirm(ctx, &shardlogpb.ConfirmRequest{Channel: channel, Shard: shard, Envelope: envelope})
 	switch status.Code(err) {
+	case codes.OK:
+		return true, nil
+	case codes.Aborted:
+		return true, err
 	case codes.NotFound:
 		return false, nil
-	case codes.Unavailable:
-		logger.Warnw("Shard leader unavailable for a confirmation; submitting the transaction as usual", "channel", channel, "shard", shard, "error", err)
+	default:
+		logger.Warnw("Shard log could not confirm the transaction; submitting it as usual", "channel", channel, "shard", shard, "error", err)
 		return false, nil
 	}
-	return true, err
+}
+
+// conflictPosition returns the position of the reservation an admission conflict
+// refers to, or nil
+func conflictPosition(err error) *shardlogpb.Position {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.Aborted {
+		return nil
+	}
+	for _, d := range st.Details() {
+		if p, ok := d.(*shardlogpb.Position); ok {
+			return p
+		}
+	}
+	return nil
 }

@@ -29,6 +29,25 @@ type Broadcaster interface {
 	BroadcastInOrder(ctx context.Context, channel string, env *cb.Envelope) error
 }
 
+// OrderPreserver is implemented by a Broadcaster that knows whether a channel's
+// ordering service orders sequential broadcasts as sent. A Raft channel does (one
+// orderer, one stream); a BFT channel only makes it likely, since a request
+// acknowledged by a quorum may still be ordered after one sent later.
+type OrderPreserver interface {
+	PreservesOrder(channel string) bool
+}
+
+// Parent orderings: how long a confirmed transaction waits for each transaction it
+// read from, on a channel whose ordering service does not preserve order
+const (
+	// ParentOrderingAcknowledged waits until the parent's broadcast was
+	// acknowledged: fast, but a child may be ordered first and then fail validation
+	ParentOrderingAcknowledged = "acknowledged"
+	// ParentOrderingCommitted waits until the parent has committed: the child is
+	// always ordered after it, at the cost of about one block per link of a chain
+	ParentOrderingCommitted = "committed"
+)
+
 // confirmation is what a verified confirm request refers to
 type confirmation struct {
 	env     *cb.Envelope
@@ -97,6 +116,40 @@ func checkConfirmation(acl ACLProvider, channel, shard string, envBytes []byte) 
 	return &confirmation{env: env, txID: chdr.GetTxId(), creator: shdr.GetCreator(), prpHash: prpHash[:]}, nil
 }
 
+// waitsForParentCommits reports whether confirmed transactions of channel wait for
+// their parents to commit: when so configured and the ordering service does not
+// preserve the order of sequential broadcasts
+func (s *Sequencer) waitsForParentCommits(channel string) bool {
+	if s.parentOrdering != ParentOrderingCommitted {
+		return false
+	}
+	op, ok := s.getBroadcaster().(OrderPreserver)
+	return !ok || !op.PreservesOrder(channel)
+}
+
+// waitForParentCommits waits until every parent of r that this log knows has
+// committed, bounded by the commit timeout. A parent that is dropped or does not
+// commit in time fails r.
+func (s *Sequencer) waitForParentCommits(l *shardLog, r *reservationState) error {
+	timer := time.NewTimer(s.commitTimeout)
+	defer timer.Stop()
+	for _, producer := range r.parents {
+		parent := l.lookup(producer)
+		if parent == nil {
+			continue // committed before this epoch, or forgotten after it resolved
+		}
+		select {
+		case <-parent.resolved:
+		case <-timer.C:
+			return status.Errorf(codes.Aborted, "parent transaction %s did not commit within %s", producer, s.commitTimeout)
+		}
+		if l.outcomeOf(parent) != outcomeCommitted {
+			return status.Errorf(codes.Aborted, "parent transaction %s will not commit", producer)
+		}
+	}
+	return nil
+}
+
 // SetBroadcaster sets how confirmed transactions reach the ordering service
 func (s *Sequencer) SetBroadcaster(b Broadcaster) {
 	s.broadcaster.Store(&b)
@@ -117,7 +170,14 @@ func (s *Sequencer) Confirm(ctx context.Context, req *shardlogpb.ConfirmRequest)
 	if err != nil {
 		return nil, err
 	}
+	// only the verification counts against the bound: waiting for the broadcast
+	// below holds no CPU, and holding a slot would let slow orderers starve Reserve
+	release, err := s.admission.request()
+	if err != nil {
+		return nil, err
+	}
 	c, err := checkConfirmation(s.acl, req.GetChannel(), req.GetShard(), req.GetEnvelope())
+	release()
 	if err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
@@ -125,7 +185,7 @@ func (s *Sequencer) Confirm(ctx context.Context, req *shardlogpb.ConfirmRequest)
 	if r == nil {
 		return nil, status.Errorf(codes.NotFound, "transaction %s is not reserved", c.txID)
 	}
-	if !bytes.Equal(c.creator, r.creator) {
+	if !l.matchesCreator(r, c.creator) {
 		return nil, status.Error(codes.PermissionDenied, "transaction creator is not the creator of the reservation")
 	}
 	if !bytes.Equal(c.prpHash, r.prpHash) {
@@ -155,14 +215,20 @@ func (s *Sequencer) Confirm(ctx context.Context, req *shardlogpb.ConfirmRequest)
 // transaction that will not be ordered.
 func (s *Sequencer) submit(channel string, l *shardLog, r *reservationState, env *cb.Envelope) {
 	fail := func(err error) {
-		l.drop(r.txID)
+		if l.raft != nil {
+			l.raft.proposeDrop(r.txID)
+		} else {
+			l.drop(r.txID)
+		}
 		r.finish(err)
 	}
 	deadline := time.Now().Add(s.parentWait)
 	for _, producer := range r.parents {
 		parent := l.lookup(producer)
-		if parent == nil {
-			continue // committed before this epoch, or never reserved: nothing to order against
+		if parent == nil || l.isInherited(parent) {
+			// committed before this epoch, or never reserved: nothing to order against;
+			// or reserved under an earlier Raft leader, whose submission is not known here
+			continue
 		}
 		timer := time.NewTimer(time.Until(deadline))
 		select {
@@ -174,6 +240,14 @@ func (s *Sequencer) submit(channel string, l *shardLog, r *reservationState, env
 			}
 		case <-timer.C:
 			fail(status.Errorf(codes.Aborted, "parent transaction %s was not submitted within %s", producer, s.parentWait))
+			return
+		}
+	}
+	if s.waitsForParentCommits(channel) {
+		// the ordering service may reorder sequential broadcasts: hold the child
+		// until every parent has committed, so it is never ordered first
+		if err := s.waitForParentCommits(l, r); err != nil {
+			fail(err)
 			return
 		}
 	}

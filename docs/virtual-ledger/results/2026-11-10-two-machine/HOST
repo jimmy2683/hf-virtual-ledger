@@ -1,0 +1,15 @@
+Two-machine runs, started 2026-11-10T19:05:43+05:30.
+network: vedan.iith.ac.in (2 x Xeon E5-2690 v4), integration/vlbench in serve mode (VL_EXP_SERVE): one Raft
+  orderer and 4 peers (2 organisations x 2), leader elected among 3 candidates for "vl"; pinned to CPUs
+  14-17,42-45 (4 cores and their hyper-threads, socket 1), ledgers in /dev/shm. Loopback only.
+clients: this laptop (11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz, 8 threads, Linux 7.1.5+kali-amd64),
+  two vlload workers per workload, one per organisation with that organisation's User1 identity at its own
+  gateway, the clients split evenly; they start at the same instant (-start-at).
+path: laptop (Wi-Fi, 192.168.31.179) -> campus network -> vedan (192.168.50.59), every connection through forward
+  tunnels of one SSH connection from the laptop (vedan cannot open connections to the laptop). ping RTT at the
+  start: min 1.06, mean 2.74, max 7.53 ms over 20 pings.
+at the same time on vedan: the experiment campaign (results/2026-11-10-vedan) on CPUs 0-11,28-39 (socket 0).
+systems: vanilla (stock Fabric code paths), vl (Virtual Ledger, leader elected among 3); the order alternates
+  between repetitions. Workloads (hot accounts:clients) 4096:64 128:64 16:64 2:64 4096:256 2:256, 30 s each,
+  after a 5 s warm-up per network; every workload is verified on every peer (vlload verify).
+code: the laptop working tree, the same as on vedan (rsync), with the serve mode of integration/vlbench.

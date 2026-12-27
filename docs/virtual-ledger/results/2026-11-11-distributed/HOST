@@ -1,0 +1,18 @@
+Distributed campaign (experiments 18-20): each network spans two machines; nothing is simulated (no added delay).
+machine A, the laptop: 11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz, 8 threads, 15 GiB, NVMe disk (ext4), Wi-Fi tx bitrate: 433.3 MBit/s; address 192.168.31.x behind the Wi-Fi router's address translation.
+machine B, vedan.iith.ac.in (192.168.50.59): Intel(R) Xeon(R) CPU E5-2690 v4 @ 2.60GHz, 56 threads, 188 GiB, disk    rotational ext4; the nodes there are pinned to CPUs 14-27,42-55 (socket 1).
+placement: Org1's peers (peer0, peer1) and orderers 1 and 2 of the three-node Raft ordering cluster on vedan;
+Org2's peers (peer0, peer1), orderer 3 and every client on the laptop. Endorsement needs both organisations, so
+every transaction crosses the network; the lease/Raft candidates are Org1 peer0, Org2 peer0, Org1 peer1.
+network: every node listens on 127.0.0.1 of its own machine; the ports are forwarded between the machines through
+one SSH connection (vedan cannot reach the laptop directly), so the bytes cross the real network inside SSH
+(encrypted, one TCP connection). Round trip laptop-vedan, measured before each run, is in campaign.log.
+disks: ledgers, Raft write-ahead logs and logs on real disks (/var/tmp on both machines), not in memory.
+clocks: both synchronised by NTP.
+code: the laptop working tree (COMMIT 5f16a1f plus the changes of auditlog Entries 24-43 and the Raft mode), binaries
+built once on the laptop (CGO_ENABLED=0) and copied to vedan for each run.
+started: 2026-11-11T17:24:02+05:30
+experiment 19 (the contention benchmark's network) has one peer per organisation: Org1 peer0 and orderers 1-2 on
+vedan, Org2 peer0 and orderer 3 on the laptop; its lease and Raft candidates are those two peers (one per machine),
+and its fixed sequencer is Org1 peer0. Experiment 20's clients use Org2 peer1's gateway (on the laptop).
+vedan's disk is rotational, the laptop's is solid-state: a synced write costs more on vedan.

@@ -22,7 +22,6 @@ import (
 	"github.com/hyperledger/fabric/integration/nwo/commands"
 	"github.com/hyperledger/fabric/internal/peer/shardlog/shardlogpb"
 	"github.com/hyperledger/fabric/protoutil"
-	dcli "github.com/moby/moby/client"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gbytes"
@@ -63,8 +62,7 @@ var _ = Describe("Virtual Ledger elected shard leaders", func() {
 		var err error
 		testDir, err = os.MkdirTemp("", "speculative-failover")
 		Expect(err).NotTo(HaveOccurred())
-		client, err := dcli.New(dcli.FromEnv)
-		Expect(err).NotTo(HaveOccurred())
+		client := dockerClient()
 
 		config := nwo.BasicEtcdRaft()
 		for _, org := range []string{"Org1", "Org2"} {
@@ -85,6 +83,7 @@ var _ = Describe("Virtual Ledger elected shard leaders", func() {
 				"address":         network.PeerAddress(p, nwo.ListenPort),
 				"mspID":           network.Organization(p.Organization).MSPID,
 				"tlsRootCertFile": filepath.Join(network.PeerLocalTLSDir(p), "ca.crt"),
+				"signCertFile":    network.PeerCert(p),
 			})
 		}
 		By("making three peers candidates for shard leadership and a fourth a follower")

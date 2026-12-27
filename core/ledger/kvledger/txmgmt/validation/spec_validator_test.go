@@ -247,10 +247,12 @@ func TestSpecReadMalformed(t *testing.T) {
 	tests := map[string]*kvrwset.KVRead{
 		"version and spec both set": {
 			Key: "acctB", Version: &kvrwset.Version{BlockNum: 1, TxNum: 1},
-			Spec: &kvrwset.SpecRead{ProducerTxId: "tx-p", ValueHash: e.hash("7")},
+			Spec: rwsetutil.NewSpecKVRead("acctB", "tx-p", e.hash("7")).GetSpec(),
 		},
-		"empty producer": {Key: "acctB", Spec: &kvrwset.SpecRead{ValueHash: e.hash("7")}},
-		"empty hash":     {Key: "acctB", Spec: &kvrwset.SpecRead{ProducerTxId: "tx-p"}},
+		"empty producer":         rwsetutil.NewSpecKVRead("acctB", "", e.hash("7")),
+		"empty hash":             rwsetutil.NewSpecKVRead("acctB", "tx-p", nil),
+		"invalid UTF-8 producer": {Key: "acctB", Spec: []byte{0x0a, 0x02, 0xff, 0xfe}},
+		"truncated":              {Key: "acctB", Spec: []byte{0x0a, 0x05, 'a'}},
 	}
 	for name, read := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -369,8 +371,9 @@ func TestSpecReadCapabilityOffMatchesUpstream(t *testing.T) {
 }
 
 // Recovery (CommitLostBlock) re-applies a block's valid transactions without MVCC
-// validation and without the capability flag. It must produce the same updates,
-// including the last-writer records, as the live commit did.
+// validation, with the capability flag of the config block in effect. It must
+// produce the same updates, including the last-writer records, as the live commit
+// did.
 func TestSpecReadLiveCommitMatchesRecovery(t *testing.T) {
 	e := newSpecTestEnv(t)
 	txs := []specTx{
@@ -395,8 +398,9 @@ func TestSpecReadLiveCommitMatchesRecovery(t *testing.T) {
 	codes, liveUpdates := e.validate(live)
 	require.Equal(t, []peer.TxValidationCode{valid, specConf, valid, valid}, codes)
 
-	// recovery sees only the transactions flagged valid in the stored block
-	recovery := e.buildBlock(2, false, txs...)
+	// recovery sees only the transactions flagged valid in the stored block, and
+	// the capability from the channel configuration, as the live commit did
+	recovery := e.buildBlock(2, true, txs...)
 	var validTxs []*transaction
 	for i, tx := range recovery.txs {
 		if codes[i] == valid {
@@ -472,4 +476,28 @@ func TestSpecReadOnCouchDB(t *testing.T) {
 		}},
 	))
 	require.Equal(t, []peer.TxValidationCode{valid, specConf}, codes)
+}
+
+// Without the speculative-reads capability the reserved namespace is an ordinary
+// one, as on an upstream peer: a valid transaction's writes to it are applied and
+// no last-writer record is written. Only a V1.x channel can make such a
+// transaction valid (a system chaincode's writes to other namespaces are checked
+// against no policy of theirs); live commit and recovery agree.
+func TestReservedNamespaceIsOrdinaryWithoutTheCapability(t *testing.T) {
+	e := newSpecTestEnv(t)
+	tx := specTx{id: "tx-legacy", marker: true, build: func(b *rwsetutil.RWSetBuilder) {
+		b.AddToWriteSet("ns1", "acctA", []byte("90"))
+	}}
+	live := e.buildBlock(2, false, tx)
+	codes, liveUpdates := e.validate(live)
+	require.Equal(t, []peer.TxValidationCode{valid}, codes)
+	require.Equal(t, speculative.MarkerValue, liveUpdates.publicUpdates.Get(speculative.Namespace, speculative.MarkerKey).Value,
+		"the transaction's own write to the namespace is applied")
+	require.Nil(t, liveUpdates.publicUpdates.Get(speculative.Namespace, speculative.LastWriterKey("ns1", "acctA")),
+		"no last-writer record")
+
+	recovery := e.buildBlock(2, false, tx)
+	recoveryUpdates, _, err := e.val.validateAndPrepareBatch(recovery, false)
+	require.NoError(t, err)
+	require.Equal(t, liveUpdates.publicUpdates.Updates, recoveryUpdates.publicUpdates.Updates)
 }

@@ -1,0 +1,3 @@
+system,Transactions,reps,Throughput (tx/s) mean,Throughput (tx/s) sd,Mean commit time (ms) mean,Mean commit time (ms) sd,p99 commit time (ms) mean,p99 commit time (ms) sd,"Mean response time, all (ms) mean","Mean response time, all (ms) sd",Rejects per transaction mean,Rejects per transaction sd,Aborted transactions mean,Aborted transactions sd
+Stock Fabric,1000,5,4.44,0.2,6701.8,260.6,78564.4,10967.5,6701.8,260.6,2.332,0.221,0.0,0.0
+VL-3,1000,5,14.97,0.05,2089.7,8.8,2557.9,408.3,2089.7,8.8,0.06,0.025,0.0,0.0

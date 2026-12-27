@@ -20,6 +20,7 @@ import (
 	"bytes"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 )
 
 const (
@@ -64,6 +65,41 @@ func IsMarkerOnly(kvRWSet *kvrwset.KVRWSet) bool {
 	}
 	w := kvRWSet.GetWrites()[0]
 	return w.GetKey() == MarkerKey && !w.GetIsDelete() && bytes.Equal(w.GetValue(), MarkerValue)
+}
+
+// HasMarker returns true if txRWSet carries the marker: the speculative
+// simulator adds it to every transaction that writes
+func HasMarker(txRWSet *rwsetutil.TxRwSet) bool {
+	for _, ns := range txRWSet.NsRwSets {
+		if ns.NameSpace == Namespace && IsMarkerOnly(ns.KvRwSet) {
+			return true
+		}
+	}
+	return false
+}
+
+// Speculated returns true if txRWSet came from a speculative simulation of
+// namespace: it carries the marker or a speculative read of namespace. A
+// simulation that fell back to committed state (a range scan, rich query or
+// metadata read in namespace), or that ran on an endorser with speculation off,
+// carries neither, and must not be reserved: its writes would enter the overlay
+// although nothing records it as their last writer, so every transaction that
+// read them would abort.
+func Speculated(txRWSet *rwsetutil.TxRwSet, namespace string) bool {
+	if HasMarker(txRWSet) {
+		return true
+	}
+	for _, ns := range txRWSet.NsRwSets {
+		if ns.NameSpace != namespace {
+			continue
+		}
+		for _, r := range ns.KvRwSet.GetReads() {
+			if len(r.GetSpec()) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsReservedNamespace returns true for the reserved Virtual Ledger namespace

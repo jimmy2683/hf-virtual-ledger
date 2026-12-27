@@ -181,6 +181,42 @@ func (e endorserChannelAdapter) Channel(channelID string) *endorser.Channel {
 // shardLogPeerResources gives the Virtual Ledger shard log access to the peer's channels
 type shardLogPeerResources struct {
 	peer *peer.Peer
+	// policies checks reservations against chaincode endorsement policies
+	policies *shardlog.LifecyclePolicyChecker
+}
+
+// newShardLogPeerResources returns the shard log's access to peerInstance, which
+// checks endorsement policies with the _lifecycle's validation information
+func newShardLogPeerResources(peerInstance *peer.Peer, validationInfo shardlog.ValidationInfoProvider, policyManagers policies.ChannelPolicyManagerGetter) shardLogPeerResources {
+	s := shardLogPeerResources{peer: peerInstance}
+	s.policies = &shardlog.LifecyclePolicyChecker{
+		ValidationInfo: validationInfo,
+		QueryExecutor: func(channelID string) (ledger.QueryExecutor, error) {
+			peerChannel := peerInstance.Channel(channelID)
+			if peerChannel == nil {
+				return nil, errors.Errorf("channel %s not found", channelID)
+			}
+			return peerChannel.Ledger().NewQueryExecutor()
+		},
+		Deserializers: s,
+		Policies:      policyManagers,
+	}
+	return s
+}
+
+func (s shardLogPeerResources) TxIDExists(channelID, txID string) (bool, error) {
+	peerChannel := s.peer.Channel(channelID)
+	if peerChannel == nil {
+		return false, errors.Errorf("channel %s not found", channelID)
+	}
+	return peerChannel.Ledger().TxIDExists(txID)
+}
+
+// the sequencer refuses to reserve a transaction ID that is already committed
+var _ shardlog.TxIDChecker = shardLogPeerResources{}
+
+func (s shardLogPeerResources) CheckEndorsementPolicy(channelID, chaincode string, signatureSet []*protoutil.SignedData) error {
+	return s.policies.CheckEndorsementPolicy(channelID, chaincode, signatureSet)
 }
 
 func (s shardLogPeerResources) IdentityDeserializer(channelID string) (msp.IdentityDeserializer, error) {
@@ -203,6 +239,10 @@ func (s shardLogPeerResources) SpeculativeReadsEnabled(channelID string) bool {
 	peerChannel := s.peer.Channel(channelID)
 	return peerChannel != nil && peerChannel.Capabilities().SpeculativeReads()
 }
+
+// the gateway tells the shard log which channels preserve broadcast order (BFT
+// parent ordering)
+var _ shardlog.OrderPreserver = (*gateway.Server)(nil)
 
 // ledgerHashFunc hashes as the ledger does when it validates speculative reads
 func ledgerHashFunc(data []byte) ([]byte, error) {
@@ -815,6 +855,7 @@ func serve(args []string) error {
 		return errors.WithMessage(err, "invalid peer.shardLog configuration")
 	}
 	var shardLogNode *shardlog.Node
+	shardLogConfig.MetricsProvider = metricsProvider
 	if shardLogConfig.Enabled {
 		logger.Infow("Starting Virtual Ledger shard log", "sequencer", shardLogConfig.Sequencer, "candidates", len(shardLogConfig.Candidates), "shards", shardLogConfig.Shards)
 		shardLogNode, err = shardlog.Start(
@@ -822,7 +863,7 @@ func serve(args []string) error {
 			shardLogConfig,
 			peerServer.Server(),
 			aclProvider,
-			shardLogPeerResources{peer: peerInstance},
+			newShardLogPeerResources(peerInstance, lifecycleValidatorCommitter, policyMgr),
 			signingIdentity,
 			serverConfig.SecOpts,
 			ledgerHashFunc,
@@ -984,6 +1025,7 @@ func serve(args []string) error {
 				// the gateway reserves and confirms through the shard log, and the
 				// sequencer submits confirmed transactions through the gateway
 				gatewayServer.SetShardLog(shardLogNode.Gateway)
+				gatewayServer.SetReserveConflictRetries(shardLogConfig.ReserveConflictRetries)
 				shardLogNode.SetBroadcaster(gatewayServer)
 			}
 		} else {

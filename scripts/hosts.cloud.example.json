@@ -1,0 +1,5 @@
+[
+  {"name": "org1", "target": "fabric@10.0.0.11", "nodes": "OrdererOrg.orderer1,Org1.*", "cpus": null},
+  {"name": "org2", "target": "fabric@10.0.0.12", "nodes": "OrdererOrg.orderer2,Org2.*", "cpus": null},
+  {"name": "org3", "target": "fabric@10.0.0.13", "nodes": "OrdererOrg.orderer3,Org3.*", "cpus": null}
+]

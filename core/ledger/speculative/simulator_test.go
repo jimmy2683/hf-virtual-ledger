@@ -78,6 +78,14 @@ func (f *fakeSimulator) GetStateMetadata(ns, key string) (map[string][]byte, err
 	return nil, nil
 }
 
+func (f *fakeSimulator) SetStateMetadata(ns, key string, metadata map[string][]byte) error {
+	return nil
+}
+
+func (f *fakeSimulator) DeleteStateMetadata(ns, key string) error {
+	return nil
+}
+
 func (f *fakeSimulator) GetTxSimulationResults() (*ledger.TxSimulationResults, error) {
 	return f.builder.GetTxSimulationResults()
 }
@@ -129,7 +137,7 @@ func TestSimulatorReadsOverlayFirst(t *testing.T) {
 	h90, _ := sha([]byte("90"))
 	cc := readsOf(t, res, "cc")
 	require.Len(t, cc.GetReads(), 2)
-	require.True(t, proto.Equal(&kvrwset.KVRead{Key: "a", Spec: &kvrwset.SpecRead{ProducerTxId: "tx-a1", ValueHash: h90}}, cc.GetReads()[0]))
+	require.True(t, proto.Equal(rwsetutil.NewSpecKVRead("a", "tx-a1", h90), cc.GetReads()[0]))
 	require.Equal(t, "b", cc.GetReads()[1].GetKey())
 	require.Equal(t, uint64(1), cc.GetReads()[1].GetVersion().GetTxNum())
 
@@ -163,8 +171,10 @@ func TestSimulatorMultipleKeysAndDeletes(t *testing.T) {
 	}
 	require.Equal(t, []string{"a", "b", "gone", "missing"}, keys)
 	hEmpty, _ := sha(nil)
-	require.Equal(t, "tx-d", cc.GetReads()[2].GetSpec().GetProducerTxId())
-	require.Equal(t, hEmpty, cc.GetReads()[2].GetSpec().GetValueHash())
+	spec, err := rwsetutil.SpecReadOf(cc.GetReads()[2])
+	require.NoError(t, err)
+	require.Equal(t, "tx-d", spec.GetProducerTxId())
+	require.Equal(t, hEmpty, spec.GetValueHash())
 
 	// read-only: no marker
 	require.Nil(t, findNsRwSet(res.PubSimulationResults, Namespace))
@@ -186,6 +196,24 @@ func TestSimulatorTaint(t *testing.T) {
 		require.NoError(t, err)
 		_, err = s.GetTxSimulationResults()
 		require.ErrorIs(t, err, ErrRetryWithoutOverlay)
+	})
+	t.Run("metadata write of the speculated namespace (VL-24)", func(t *testing.T) {
+		s := NewSimulator(newFakeSimulator(), "cc", testView(t), sha)
+		require.NoError(t, s.SetStateMetadata("cc", "a", map[string][]byte{"k": []byte("v")}))
+		_, err := s.GetTxSimulationResults()
+		require.ErrorIs(t, err, ErrRetryWithoutOverlay)
+	})
+	t.Run("metadata delete of the speculated namespace (VL-24)", func(t *testing.T) {
+		s := NewSimulator(newFakeSimulator(), "cc", testView(t), sha)
+		require.NoError(t, s.DeleteStateMetadata("cc", "a"))
+		_, err := s.GetTxSimulationResults()
+		require.ErrorIs(t, err, ErrRetryWithoutOverlay)
+	})
+	t.Run("metadata write of another namespace", func(t *testing.T) {
+		s := NewSimulator(newFakeSimulator(), "cc", testView(t), sha)
+		require.NoError(t, s.SetStateMetadata("other", "a", nil))
+		_, err := s.GetTxSimulationResults()
+		require.NoError(t, err)
 	})
 	t.Run("range scan of another namespace", func(t *testing.T) {
 		s := NewSimulator(newFakeSimulator(), "cc", testView(t), sha)

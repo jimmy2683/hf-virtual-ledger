@@ -350,13 +350,18 @@ func (e *Endorser) ProcessProposal(ctx context.Context, signedProp *pb.SignedPro
 		e.Metrics.ProposalDuration.With(meterLabels...).Observe(time.Since(startTime).Seconds())
 	}()
 
-	hints, err := SpeculationHintsFromContext(ctx)
-	if err != nil {
-		endorserLogger.Warnw("Invalid speculation hints", "error", err.Error())
-		return &pb.ProposalResponse{Response: &pb.Response{Status: 500, Message: err.Error()}}, err
+	// Virtual Ledger: only a peer with speculation enabled reads the hint metadata;
+	// with it off, the metadata is ignored as stock Fabric ignores unknown metadata
+	var hints *SpeculationHints
+	if e.Speculation != nil {
+		var err error
+		if hints, err = SpeculationHintsFromContext(ctx); err != nil {
+			endorserLogger.Warnw("Invalid speculation hints", "error", err.Error())
+			return &pb.ProposalResponse{Response: &pb.Response{Status: 500, Message: err.Error()}}, err
+		}
 	}
 
-	pResp, err := e.processProposal(up, hints)
+	pResp, err := e.processProposal(ctx, up, hints)
 	if err != nil {
 		endorserLogger.Warnw("Failed to invoke chaincode", "channel", up.ChannelHeader.GetChannelId(), "chaincode", up.ChaincodeName, "error", err.Error())
 		// Return a nil error since clients are expected to look at the ProposalResponse response status code (500) and message.
@@ -376,12 +381,13 @@ func (e *Endorser) ProcessProposal(ctx context.Context, signedProp *pb.SignedPro
 }
 
 func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb.ProposalResponse, error) {
-	return e.processProposal(up, nil)
+	return e.processProposal(context.Background(), up, nil)
 }
 
 // processProposal is ProcessProposalSuccessfullyOrError with optional Virtual Ledger
-// speculation hints
-func (e *Endorser) processProposal(up *UnpackedProposal, hints *SpeculationHints) (*pb.ProposalResponse, error) {
+// speculation hints; ctx is the request's context, which bounds the wait for the
+// hinted shard log position
+func (e *Endorser) processProposal(ctx context.Context, up *UnpackedProposal, hints *SpeculationHints) (*pb.ProposalResponse, error) {
 	txParams := &ccprovider.TransactionParams{
 		ChannelID:  up.ChannelHeader.GetChannelId(),
 		TxID:       up.ChannelHeader.GetTxId(),
@@ -393,9 +399,13 @@ func (e *Endorser) processProposal(up *UnpackedProposal, hints *SpeculationHints
 
 	// obtained before any simulator, so that waiting for the snapshot does not hold
 	// the simulator's shared lock on the state database
-	view, err := e.Speculation.view(up, hints, e.Support.IsSysCC)
+	view, err := e.Speculation.view(ctx, up, hints, e.Support.IsSysCC)
 	if err != nil {
 		return nil, err
+	}
+	if view != nil {
+		// the overlay keeps what the view can see until the simulation is over
+		defer view.Release()
 	}
 
 	if acquireTxSimulator(up.ChannelHeader.GetChannelId(), up.ChaincodeName) {
@@ -438,7 +448,7 @@ func (e *Endorser) processProposal(up *UnpackedProposal, hints *SpeculationHints
 			// before acquiring a new one, so that a waiting commit cannot deadlock us
 			txParams.TXSimulator.Done()
 			logger.Debugf("re-simulating without the speculative overlay")
-			return e.processProposal(up, nil)
+			return e.processProposal(ctx, up, nil)
 		}
 		return nil, errors.WithMessage(err, "error in simulation")
 	}

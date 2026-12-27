@@ -42,6 +42,10 @@ message ReserveRequest {
   bytes signed_proposal = 4;
   // marshaled peer.ProposalResponse from an endorser of the shard
   bytes proposal_response = 5;
+  // marshaled peer.Endorsement, every endorsement of proposal_response's
+  // payload; together they must satisfy the chaincode's endorsement policy.
+  // When empty, proposal_response's own endorsement is the only one.
+  repeated bytes endorsements = 6;
 }
 
 message ReserveResponse {
@@ -67,7 +71,7 @@ message SubscribeInfo {
   string channel = 1;
   string shard = 2;
   // the epoch the subscriber has; entries are sent from from_index when it is the
-  // current epoch, otherwise from index 1 of the current epoch
+  // current epoch, otherwise from a snapshot of the current epoch at index 0
   fixed64 epoch = 3;
   uint64 from_index = 4;
 }
@@ -107,7 +111,8 @@ message Horizon {
 
 // Snapshot replaces everything up to its position, for a subscriber that is
 // behind the sequencer's first retained entry. It holds what views at or after
-// horizon (the position's index + 1) can still see.
+// horizon can still see; horizon is the log's horizon (0 for a log that has
+// forgotten nothing).
 message Snapshot {
   uint64 horizon = 1;
   // the ledger height views at the snapshot's position need
@@ -164,6 +169,10 @@ message LeaseMessage {
   uint32 candidate = 5;
   // PROPOSE: the length of the lease
   uint64 duration_ms = 6;
+  // PROPOSE: the boot of each acceptor (by candidate index) whose promise the
+  // proposal relies on. An acceptor accepts only a proposal that names its
+  // current boot, so that one replayed from before it restarted is refused.
+  map<uint32, fixed64> acceptor_boots = 7;
 }
 
 message LeaseRequest {
@@ -185,6 +194,8 @@ message LeaseResponse {
   Ballot promised = 2;
   // PREPARE: the lease the acceptor accepted, if it has not expired
   Lease lease = 3;
+  // a random value the acceptor chose when it started
+  fixed64 boot = 4;
 }
 
 message LeaderRequest {
@@ -202,4 +213,115 @@ service ShardLease {
   rpc Lease(LeaseRequest) returns (LeaseResponse);
   // Leader tells gateways and replicas which candidate leads a shard
   rpc Leader(LeaderRequest) returns (LeaderResponse);
+}
+
+// Raft mode (peer.shardLog.raft). The candidates of a shard form a Raft group
+// that replicates the sequencer's commands; every member applies them, in log
+// order, to its own copy of the shard log, so every member holds the same entries
+// at the same positions. The Raft leader is the shard's sequencer. Raft is
+// crash-tolerant only: a malicious member can still make transactions abort, as
+// in the other modes, but not make the ledger inconsistent.
+
+// RaftCommand is the data of one Raft log entry
+message RaftCommand {
+  // the proposer's identifier of the request waiting for the result; 0 if none
+  fixed64 request_id = 1;
+  oneof kind {
+    RaftInit init = 2;
+    RaftReserve reserve = 3;
+    Drop drop = 4;
+    RaftResolve resolve = 5;
+    Horizon horizon = 6;
+  }
+}
+
+// RaftInit fixes the epoch of the group's shard log; only the first one applies.
+// The epoch changes only when every member's state is lost.
+message RaftInit {
+  fixed64 epoch = 1;
+  // the first block whose outcomes the log resolves
+  uint64 from_block = 2;
+}
+
+// RaftReserve asks for a reservation; the admission check runs when it is applied,
+// against the log as it is then, the same way on every member
+message RaftReserve {
+  Position snapshot = 1;
+  string tx_id = 2;
+  repeated Write writes = 3;
+  repeated string read_keys = 4;
+  repeated string parents = 5;
+  // SHA-256 of the transaction creator, which a later Confirm must match
+  bytes creator_hash = 6;
+  bytes prp_hash = 7;
+}
+
+// RaftResolve records the outcomes of a committed block
+message RaftResolve {
+  uint64 block_number = 1;
+  repeated RaftOutcome outcomes = 2;
+}
+
+message RaftOutcome {
+  string tx_id = 1;
+  bool valid = 2;
+}
+
+// RaftState is a member's applied shard log, the state-machine snapshot with
+// which Raft compacts its log
+message RaftState {
+  fixed64 epoch = 1;
+  uint64 next_block = 2;
+  uint64 base = 3;
+  uint64 horizon = 4;
+  uint64 base_height = 5;
+  uint64 last_non_horizon = 6;
+  repeated LogEntry entries = 7;
+  repeated LogEntry carried = 8;
+  // the reservations the log remembers, in index order
+  repeated RaftReservation reservations = 9;
+  map<string, uint64> last_write = 10;
+  int64 retained = 11;
+}
+
+message RaftReservation {
+  string tx_id = 1;
+  uint64 index = 2;
+  bytes creator_hash = 3;
+  bytes prp_hash = 4;
+  repeated string parents = 5;
+  // 0 pending, 1 committed, 2 dropped
+  uint32 outcome = 6;
+  uint64 resolved_at = 7;
+  repeated string children = 8;
+}
+
+// RaftHandshake opens a Step stream: the sending member, signed by its peer
+// identity, bound to the TLS certificate of the connection
+message RaftHandshake {
+  string channel = 1;
+  string shard = 2;
+  // the hash of the group's candidate list and log bounds: members configured
+  // differently refuse each other
+  bytes cluster_id = 3;
+  // Raft node IDs: candidate index + 1
+  uint64 from = 4;
+  uint64 to = 5;
+  // SHA-256 of the sender's TLS client certificate; empty without TLS
+  bytes tls_cert_hash = 6;
+}
+
+message RaftStepRequest {
+  // the first request of a stream: marshaled common.Envelope signed by the
+  // sending member, whose payload data is a marshaled RaftHandshake
+  bytes handshake = 1;
+  // marshaled raftpb.Message
+  bytes message = 2;
+}
+
+message RaftStepResponse {}
+
+service ShardRaft {
+  // Step carries Raft messages from one member to another
+  rpc Step(stream RaftStepRequest) returns (RaftStepResponse);
 }

@@ -80,13 +80,38 @@ peer:
     # participating peer lists the same candidates in the same order; the one
     # whose address equals peer.address is this peer. List at least three, so
     # that a majority survives one failure. Leave empty to use sequencer above.
+    # signCertFile pins a candidate to its peer's signing (enrollment)
+    # certificate, so that no other peer of its organisation can speak as it in
+    # elections; without it, any peer of mspID can. Set it for every candidate.
     #   - address: peer0.org1.example.com:7051
     #     mspID: Org1MSP
     #     tlsRootCertFile: /path/to/org1/tlsca.pem
+    #     signCertFile: /path/to/peer0.org1/msp/signcerts/cert.pem
     candidates: []
     # The length of a shard lease: a failed leader is replaced after about this
     # long, during which its shards run as stock Fabric.
     leaseDuration: 5s
+    # Raft mode: instead of electing a leader with leases, the candidates form a
+    # Raft group per shard that replicates the sequencer's commands; every
+    # candidate applies them to its own copy of the log. A new leader keeps the
+    # log, its epoch and the pending reservations, so a failover does not reset
+    # the endorsers' replicas. Raft tolerates crashes, not malicious members, and
+    # each reservation costs a majority round trip and an fsync before it is
+    # granted. Every candidate must list the same candidates and log bounds
+    # (maxLiveReservations, maxRetainedBytes); members configured differently
+    # refuse each other.
+    raft:
+      enabled: false
+      # Write-ahead logs and snapshots, one directory per shard; empty means
+      # <peer.fileSystemPath>/shardlog-raft
+      dataDir:
+      # Raft's clock and timeouts: a follower that hears nothing from the leader
+      # for electionTicks ticks starts an election
+      tickInterval: 100ms
+      electionTicks: 10
+      heartbeatTicks: 1
+      # Applied entries after which a member snapshots its log and compacts Raft's
+      snapshotEntries: 10000
     # Reservations allowed per creator identity: sustained rate and burst.
     reservationsPerSecond: 50
     reservationBurst: 100
@@ -111,6 +136,38 @@ peer:
     viewRetention: 2m
     # On the sequencing peer: the most unresolved reservations a shard holds.
     maxLiveReservations: 10000
+    # On the sequencing peer: the most bytes one reservation may hold (its
+    # transaction ID, its writes to the shard, its creator and the transactions
+    # it read from) and the most keys it may read or write in the shard. A larger
+    # transaction is not reserved and runs as in stock Fabric.
+    maxReservationBytes: 1048576
+    maxReservationKeys: 10000
+    # On the sequencing peer: the most bytes a shard log retains, counting every
+    # reservation it still holds, including resolved ones kept until they leave
+    # viewRetention. Each replica holds about the same. Further reservations are
+    # refused until the log shrinks; the transactions run as in stock Fabric.
+    maxRetainedBytes: 268435456
+    # On the sequencing peer, for BFT channels only: a confirmed transaction is
+    # broadcast once the transactions it read from were acknowledged by the
+    # ordering service ("acknowledged"), or once they committed ("committed").
+    # BFT ordering may put a transaction acknowledged earlier after one sent
+    # later; the child then fails validation and is retried. "committed" rules
+    # that out at the cost of about one block per link of a chain of hot-key
+    # transactions. Raft channels preserve the order and ignore this setting.
+    bftParentOrdering: acknowledged
+    # On the sequencing peer: the requests (current index, reserve, confirm) it
+    # verifies at once; more are refused at once, before any signature is
+    # checked, and their transactions run as in stock Fabric. A reserve request
+    # larger than four times maxReservationBytes is likewise refused unchecked.
+    maxConcurrentRequests: 512
+    # On the sequencing peer: the log streams it serves at once, in total and to
+    # one identity. Every replicating peer holds one stream per shard.
+    maxSubscriptions: 1024
+    maxSubscriptionsPerIdentity: 64
+    # On a gateway peer: how many times the gateway endorses a transaction again
+    # after a reservation conflict, at the shard log's new position, before it
+    # returns the conflict to the client. 0 returns every conflict at once.
+    reserveConflictRetries: 2
 
   # Keepalive settings for peer server and clients
   keepalive:

@@ -1,0 +1,20 @@
+16:09:03 run e14-vl-raft-c3-r2
+16:15:22 run e14-vl-c3-r2
+16:21:30 run e14-vanilla-c0-r2
+16:37:43 run e15-vl-raft-r2
+16:42:22 run e15-vl-leased-r2
+16:47:01 run e15-vanilla-r2
+16:51:39 run e16-vl-raft-r2
+16:53:40 run e16-vl-leased-r2
+16:55:38 run e16-vanilla-r2
+16:57:34 run e17-vl-raft-c3-d10ms-r2
+16:58:39 run e17-vl-c3-d10ms-r2
+16:59:42 run e17-vanilla-c0-d10ms-r2
+17:01:27 run e17-vl-raft-c3-d25ms-r2
+17:02:45 run e17-vl-c3-d25ms-r2
+17:03:59 run e17-vanilla-c0-d25ms-r2
+17:06:08 run e17-vl-raft-c3-d50ms-r2
+17:07:56 run e17-vl-c3-d50ms-r2
+17:09:44 run e17-vanilla-c0-d50ms-r2
+17:12:32 done; results in /home/cs23btech11023/workspace/results/2026-11-11-raft
+17:12:32 lane finished

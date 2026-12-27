@@ -119,3 +119,27 @@ func TestRateLimiter(t *testing.T) {
 		require.True(t, unlimited.allow([]byte("alice")))
 	}
 }
+
+// TestParentDroppedTellsWhereTheDropIs covers issue VL-25: a reservation that read
+// from a dropped transaction is refused with the index of the drop entry, so that
+// the gateway can wait for its replica to apply the drop before endorsing again
+func TestParentDroppedTellsWhereTheDropIs(t *testing.T) {
+	l := newShardLog(7, 0)
+	now := time.Unix(1000, 0)
+	_, err := l.reserve(l.position(), res("parent", nil, writes("a")), now)
+	require.NoError(t, err)
+	require.Equal(t, []string{"parent"}, l.drop("parent"))
+	dropAt := l.position().GetIndex()
+
+	child := res("child", []string{"a"}, writes("b"))
+	child.parents = []string{"parent"}
+	_, err = l.reserve(pos(7, 1), child, now)
+	require.ErrorIs(t, err, ErrParentDropped)
+	var pe *ParentDroppedError
+	require.ErrorAs(t, err, &pe)
+	require.Equal(t, dropAt, pe.Index)
+
+	// endorsed again at the drop, the transaction no longer reads from the parent
+	_, err = l.reserve(pos(7, dropAt), res("child", []string{"a"}, writes("b")), now)
+	require.NoError(t, err)
+}

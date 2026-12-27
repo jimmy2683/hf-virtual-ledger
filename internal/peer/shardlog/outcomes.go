@@ -157,8 +157,8 @@ func (s *Sequencer) resolveBlock(channel string, block uint64, outcomes []txOutc
 			continue
 		}
 		l := s.serving(key)
-		if l == nil {
-			continue
+		if l == nil || l.raft != nil {
+			continue // a Raft group's leader resolves its own log
 		}
 		committed, dropped := l.resolveBlock(block, outcomes)
 		if len(committed)+len(dropped) > 0 {

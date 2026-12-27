@@ -111,10 +111,38 @@ func TestTxSimulationResultWithSpecReads(t *testing.T) {
 	require.NoError(t, err)
 	reads := txRWSet.NsRwSets[0].KvRwSet.GetReads()
 	require.Len(t, reads, 3)
-	require.Nil(t, reads[0].GetSpec())
-	require.Equal(t, "producer-tx", reads[1].GetSpec().GetProducerTxId())
-	require.Equal(t, []byte("hash2"), reads[1].GetSpec().GetValueHash())
+	require.Empty(t, reads[0].GetSpec())
+	spec, err := SpecReadOf(reads[1])
+	require.NoError(t, err)
+	require.Equal(t, "producer-tx", spec.GetProducerTxId())
+	require.Equal(t, []byte("hash2"), spec.GetValueHash())
 	require.Nil(t, reads[1].GetVersion())
+}
+
+// The speculative-read field is opaque bytes: a read set whose field 3 does not
+// decode as a SpecRead parses, as it does on an upstream peer, which skips the
+// field as unknown; only SpecReadOf, used where speculative reads are in effect,
+// rejects it
+func TestMalformedSpecFieldParsesLikeUpstream(t *testing.T) {
+	for name, spec := range map[string][]byte{
+		"invalid UTF-8 producer": {0x0a, 0x02, 0xff, 0xfe},
+		"truncated":              {0x0a, 0x05, 'a'},
+		"wrong wire type":        {0x0b},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := proto.Marshal(&kvrwset.KVRWSet{Reads: []*kvrwset.KVRead{{Key: "k", Spec: spec}}})
+			require.NoError(t, err)
+			txRWSet, err := TxRwSetFromProtoMsg(&rwset.TxReadWriteSet{
+				DataModel: rwset.TxReadWriteSet_KV,
+				NsRwset:   []*rwset.NsReadWriteSet{{Namespace: "ns1", Rwset: raw}},
+			})
+			require.NoError(t, err)
+			read := txRWSet.NsRwSets[0].KvRwSet.GetReads()[0]
+			require.Equal(t, spec, read.GetSpec())
+			_, err = SpecReadOf(read)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestSpecReadReplacedByLaterRead(t *testing.T) {
@@ -128,7 +156,7 @@ func TestSpecReadReplacedByLaterRead(t *testing.T) {
 	require.NoError(t, err)
 	reads := txRWSet.NsRwSets[0].KvRwSet.GetReads()
 	require.Len(t, reads, 1)
-	require.Nil(t, reads[0].GetSpec())
+	require.Empty(t, reads[0].GetSpec())
 	require.Equal(t, &kvrwset.Version{BlockNum: 2, TxNum: 0}, reads[0].GetVersion())
 }
 

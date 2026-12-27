@@ -8,7 +8,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -57,13 +59,66 @@ func (gs *Server) Endorse(ctx context.Context, request *gp.EndorseRequest) (*gp.
 
 	logger := gs.logger.With("channel", channel, "chaincode", chaincodeID, "txID", request.GetTransactionId())
 
+	if gs.shardLog == nil {
+		// the Virtual Ledger is off on this peer: stock Fabric's endorsement
+		return gs.endorse(ctx, nil, request, header, payload, channel, chaincodeID, hasTransientData, logger)
+	}
+	for attempt := 0; ; attempt++ {
+		resp, err := gs.endorseSpeculatively(ctx, request, header, payload, channel, chaincodeID, hasTransientData, signedProposal, logger)
+		if attempt >= gs.reserveConflictRetries || !reserveConflict(err) || ctx.Err() != nil {
+			return resp, err
+		}
+		// the transaction read a key that a transaction reserved meanwhile wrote:
+		// endorse it again at the shard log's new position, which the local replica
+		// has reached (GatewayShardLog.Reserve waits for it), instead of returning
+		// the conflict for the client to retry at a position that may still be stale
+		logger.Debugw("Reservation conflict; endorsing again at the shard log's new position", "attempt", attempt+1, "error", err)
+		select {
+		case <-time.After(reserveRetryJitter()):
+		case <-ctx.Done():
+			return resp, err
+		}
+	}
+}
+
+// endorseSpeculatively endorses a proposal at the shard log's current position if
+// its chaincode is a speculated shard, falling back to stock endorsement when the
+// position cannot be served or the endorsements disagree
+func (gs *Server) endorseSpeculatively(
+	ctx context.Context,
+	request *gp.EndorseRequest,
+	header *common.Header,
+	payload *peer.ChaincodeProposalPayload,
+	channel, chaincodeID string,
+	hasTransientData bool,
+	signedProposal *peer.SignedProposal,
+	logger *flogging.FabricLogger,
+) (*gp.EndorseResponse, error) {
 	// Virtual Ledger: every endorser simulates at the shard log's current position
 	specCtx, vl := gs.startSpeculation(ctx, channel, chaincodeID, signedProposal, logger)
 	resp, err := gs.endorse(specCtx, vl, request, header, payload, channel, chaincodeID, hasTransientData, logger)
-	if vl != nil && speculationUnavailable(err) {
+	switch {
+	case vl == nil:
+	case err == nil:
+		gs.speculationFallback.succeeded(vl.channel, vl.shard)
+	case errors.Is(err, errReservedBefore):
+		logger.Infow("The transaction was reserved before; endorsing it again without speculation", "shard", vl.shard)
+		return gs.endorse(ctx, nil, request, header, payload, channel, chaincodeID, hasTransientData, logger)
+	case speculationUnavailable(err):
 		// an endorser could not serve the position, for example while the replicas
 		// switch to a new shard leader: endorse as stock Fabric does
-		logger.Warnw("An endorser could not simulate at the shard log position; endorsing again without speculation", "error", err)
+		pause := gs.speculationFallback.fellBack(vl.channel, vl.shard, time.Now())
+		logger.Warnw("An endorser could not simulate at the shard log position; endorsing again without speculation", "pauseSpeculation", pause, "error", err)
+		return gs.endorse(ctx, nil, request, header, payload, channel, chaincodeID, hasTransientData, logger)
+	case speculationDiverged(err):
+		// endorsers simulating at the same position disagreed: their replicas of the
+		// shard log may hold different entries (a faulty or equivocating leader), or
+		// an endorser does not speculate (its shard log is off). Endorse as stock
+		// Fabric does, and pause speculation on the shard for a while, rather than
+		// pay for two endorsement rounds on every transaction while it lasts.
+		pause := gs.speculationFallback.fellBack(vl.channel, vl.shard, time.Now())
+		logger.Warnw("Endorsements at the same shard log position do not match; an endorser may not speculate, or the shard log replicas may have diverged. Endorsing again without speculation",
+			"shard", vl.shard, "epoch", vl.epoch, "index", vl.index, "pauseSpeculation", pause, "error", err)
 		return gs.endorse(ctx, nil, request, header, payload, channel, chaincodeID, hasTransientData, logger)
 	}
 	return resp, err

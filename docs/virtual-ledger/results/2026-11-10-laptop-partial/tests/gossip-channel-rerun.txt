@@ -1,0 +1,3 @@
+ok  	github.com/hyperledger/fabric/gossip/gossip/channel	51.851s
+ok  	github.com/hyperledger/fabric/gossip/gossip/channel	51.735s
+ok  	github.com/hyperledger/fabric/gossip/gossip/channel	51.625s

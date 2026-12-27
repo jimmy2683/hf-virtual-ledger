@@ -7,10 +7,13 @@ SPDX-License-Identifier: Apache-2.0
 package endorser_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/hyperledger/fabric-lib-go/common/metrics/metricsfakes"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
@@ -142,9 +145,10 @@ func newSpecFixture(t *testing.T, view speculative.View) *specFixture {
 			EndorsementsFailed: counter(), DuplicateTxsFailure: counter(), SimulationFailure: counter(),
 		},
 		Speculation: &endorser.Speculation{
-			Views:    f.views,
-			Enabled:  func(string) bool { return f.enabled },
-			HashFunc: specHash,
+			Views:      f.views,
+			Enabled:    func(string) bool { return f.enabled },
+			HashFunc:   specHash,
+			VerifyHint: verifyTestHint,
 		},
 	}
 	return f
@@ -177,12 +181,47 @@ func specProposal(chaincode string) *pb.SignedProposal {
 	}
 }
 
-func hintsContext(index string) context.Context {
-	return metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+// testHintSigner stands for a peer whose gateway signs hints; its "signature" of a
+// message is the message's hash, so tests can forge one
+const testHintSigner = "gateway-peer"
+
+func testHintSignature(message []byte) []byte {
+	h, _ := specHash(message)
+	return h
+}
+
+func verifyTestHint(_ string, signer, message, signature []byte) error {
+	if len(signer) == 0 || len(signature) == 0 {
+		return errors.New("the hints are not signed")
+	}
+	if string(signer) != testHintSigner || !bytes.Equal(signature, testHintSignature(message)) {
+		return errors.New("bad hint signature")
+	}
+	return nil
+}
+
+// signedHints returns hint metadata signed as a gateway would for the proposal of
+// chaincode (epoch 42, the given index)
+func signedHints(chaincode, index string) metadata.MD {
+	up, err := endorser.UnpackProposal(specProposal(chaincode))
+	if err != nil {
+		panic(err)
+	}
+	i, err := strconv.ParseUint(index, 10, 64)
+	if err != nil {
+		i = 0 // a malformed index is rejected before the signature is checked
+	}
+	return metadata.Pairs(
 		endorser.SpeculationEpochMetadataKey, "42",
 		endorser.SpeculationIndexMetadataKey, index,
 		endorser.SpeculationSubmitIntentMetadataKey, "true",
-	))
+		endorser.SpeculationSignerMetadataKey, testHintSigner,
+		endorser.SpeculationSignatureMetadataKey, string(testHintSignature(endorser.SpeculationHintMessage(specChannel, chaincode, up.ProposalHash, 42, i, true))),
+	)
+}
+
+func hintsContext(index string) context.Context {
+	return metadata.NewIncomingContext(context.Background(), signedHints(specChaincode, index))
 }
 
 func overlayView(t *testing.T) speculative.View {
@@ -232,7 +271,7 @@ func TestSpeculativeEndorsement(t *testing.T) {
 	reads := nsRWSet(txRWSet, specChaincode).GetReads()
 	require.Len(t, reads, 1)
 	h90, _ := specHash([]byte("90"))
-	require.True(t, proto.Equal(&kvrwset.KVRead{Key: "acctA", Spec: &kvrwset.SpecRead{ProducerTxId: "tx-a1", ValueHash: h90}}, reads[0]))
+	require.True(t, proto.Equal(rwsetutil.NewSpecKVRead("acctA", "tx-a1", h90), reads[0]))
 	require.True(t, speculative.IsMarkerOnly(nsRWSet(txRWSet, speculative.Namespace)))
 
 	// the reserved namespace is not reported as a chaincode to plan endorsement for
@@ -269,7 +308,7 @@ func TestSpeculativeEndorsementRetriesWithoutOverlay(t *testing.T) {
 	txRWSet := pubRWSet(t, resp)
 	reads := nsRWSet(txRWSet, specChaincode).GetReads()
 	require.Len(t, reads, 1)
-	require.Nil(t, reads[0].GetSpec(), "the retried simulation records a committed read")
+	require.Empty(t, reads[0].GetSpec(), "the retried simulation records a committed read")
 	require.Nil(t, nsRWSet(txRWSet, speculative.Namespace), "no marker without speculation")
 }
 
@@ -331,4 +370,170 @@ func TestSpeculationErrors(t *testing.T) {
 		require.Equal(t, int32(500), resp.GetResponse().GetStatus())
 		require.Empty(t, f.sims)
 	})
+}
+
+// TestSpeculationHintsMustBeAuthenticated is the regression test of issue VL-02:
+// a caller of the endorser cannot read the overlay, which holds uncommitted
+// values, by setting the hint metadata itself. Only hints a peer's gateway signed
+// for this proposal, with the intent to submit it, select an overlay view.
+func TestSpeculationHintsMustBeAuthenticated(t *testing.T) {
+	up, err := endorser.UnpackProposal(specProposal(specChaincode))
+	require.NoError(t, err)
+	signedFor := func(proposalHash []byte, index uint64, intent bool) string {
+		return string(testHintSignature(endorser.SpeculationHintMessage(specChannel, specChaincode, proposalHash, 42, index, intent)))
+	}
+	tests := []struct {
+		name   string
+		mutate func(md metadata.MD)
+		spec   func(s *endorser.Speculation)
+		msg    string
+	}{
+		{
+			name: "unsigned hints, as a direct caller would send",
+			mutate: func(md metadata.MD) {
+				md.Delete(endorser.SpeculationSignerMetadataKey)
+				md.Delete(endorser.SpeculationSignatureMetadataKey)
+			},
+			msg: "the hints are not signed",
+		},
+		{
+			name:   "a forged signature",
+			mutate: func(md metadata.MD) { md.Set(endorser.SpeculationSignatureMetadataKey, "forged") },
+			msg:    "bad hint signature",
+		},
+		{
+			name:   "a signer that is not the gateway's peer",
+			mutate: func(md metadata.MD) { md.Set(endorser.SpeculationSignerMetadataKey, "client") },
+			msg:    "bad hint signature",
+		},
+		{
+			name: "hints signed for another proposal",
+			mutate: func(md metadata.MD) {
+				md.Set(endorser.SpeculationSignatureMetadataKey, signedFor([]byte("another proposal"), 1, true))
+			},
+			msg: "bad hint signature",
+		},
+		{
+			name:   "hints signed for another index",
+			mutate: func(md metadata.MD) { md.Set(endorser.SpeculationIndexMetadataKey, "2") },
+			msg:    "bad hint signature",
+		},
+		{
+			name: "no intent to submit, even when signed",
+			mutate: func(md metadata.MD) {
+				md.Set(endorser.SpeculationSubmitIntentMetadataKey, "false")
+				md.Set(endorser.SpeculationSignatureMetadataKey, signedFor(up.ProposalHash, 1, false))
+			},
+			msg: "not marked for submission",
+		},
+		{
+			name:   "no submit intent at all",
+			mutate: func(md metadata.MD) { md.Delete(endorser.SpeculationSubmitIntentMetadataKey) },
+			msg:    "not marked for submission",
+		},
+		{
+			name:   "a peer that cannot verify hints",
+			mutate: func(metadata.MD) {},
+			spec:   func(s *endorser.Speculation) { s.VerifyHint = nil },
+			msg:    "cannot be authenticated by this peer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSpecFixture(t, overlayView(t))
+			if tt.spec != nil {
+				tt.spec(f.e.Speculation)
+			}
+			md := signedHints(specChaincode, "1")
+			tt.mutate(md)
+			resp, err := f.e.ProcessProposal(metadata.NewIncomingContext(context.Background(), md), specProposal(specChaincode))
+			require.NoError(t, err)
+			require.Equal(t, int32(500), resp.GetResponse().GetStatus())
+			require.Contains(t, resp.GetResponse().GetMessage(), endorser.SpeculationUnavailable, "the gateway retries without speculation")
+			require.Contains(t, resp.GetResponse().GetMessage(), tt.msg)
+			require.Equal(t, 0, f.views.ViewAtCallCount(), "no overlay view was taken")
+			require.Empty(t, f.sims, "nothing was simulated")
+			require.Empty(t, f.seen, "the chaincode saw no value")
+		})
+	}
+}
+
+// Fixed hint encoding: every field is length-prefixed, so different field splits
+// never sign the same bytes
+func TestSpeculationHintMessage(t *testing.T) {
+	a := endorser.SpeculationHintMessage("ch", "ab", []byte("c"), 1, 2, true)
+	b := endorser.SpeculationHintMessage("ch", "a", []byte("bc"), 1, 2, true)
+	require.NotEqual(t, a, b)
+	require.NotEqual(t, a, endorser.SpeculationHintMessage("ch", "ab", []byte("c"), 1, 2, false))
+	require.NotEqual(t, a, endorser.SpeculationHintMessage("ch", "ab", []byte("c"), 2, 1, true))
+	require.Equal(t, a, endorser.SpeculationHintMessage("ch", "ab", []byte("c"), 1, 2, true))
+}
+
+// TestSpeculationWaitEndsWithTheRequest is the regression test of issue VL-09:
+// the wait for the hinted shard log position used a background context, so a
+// client that went away left the endorser waiting for the whole timeout
+func TestSpeculationWaitEndsWithTheRequest(t *testing.T) {
+	f := newSpecFixture(t, nil)
+	f.e.Speculation.WaitTimeout = time.Minute
+	f.views.ViewAtStub = func(ctx context.Context, _, _ string, _, _ uint64) (speculative.View, error) {
+		<-ctx.Done() // the position never arrives
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(metadata.NewIncomingContext(context.Background(), signedHints(specChaincode, "9")))
+	done := make(chan *pb.ProposalResponse, 1)
+	go func() {
+		resp, _ := f.e.ProcessProposal(ctx, specProposal(specChaincode))
+		done <- resp
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case resp := <-done:
+		require.Equal(t, int32(500), resp.GetResponse().GetStatus())
+		require.Contains(t, resp.GetResponse().GetMessage(), endorser.SpeculationUnavailable)
+		require.Empty(t, f.sims, "no simulator acquired")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the endorser kept waiting after the request was cancelled")
+	}
+}
+
+// The endorser releases the overlay view once the simulation is over, on every
+// path, so that a horizon can forget what only the view could see (VL-12)
+func TestSpeculationReleasesTheView(t *testing.T) {
+	for _, rangeRun := range []bool{false, true} {
+		o := speculative.NewOverlay()
+		require.NoError(t, o.ApplyReserve(1, "tx-a1", []speculative.Write{{Namespace: specChaincode, Key: "acctA", Value: []byte("90")}}))
+		v, err := o.ViewAt(1)
+		require.NoError(t, err)
+		f := newSpecFixture(t, v)
+		f.rangeRun = rangeRun // the retry without the overlay releases it too
+		require.Equal(t, 1, o.Size().Views)
+		resp, err := f.e.ProcessProposal(hintsContext("1"), specProposal(specChaincode))
+		require.NoError(t, err)
+		require.Equal(t, int32(200), resp.GetResponse().GetStatus())
+		require.Zero(t, o.Size().Views, "rangeRun=%v: the view was released", rangeRun)
+	}
+}
+
+// TestHintsIgnoredWhenSpeculationIsOff is a regression test of the feature-gating
+// audit: a peer without the Virtual Ledger must behave as stock Fabric, which
+// ignores unknown request metadata. It used to parse the hint keys anyway and
+// fail a proposal whose (client-supplied) keys were malformed.
+func TestHintsIgnoredWhenSpeculationIsOff(t *testing.T) {
+	f := newSpecFixture(t, overlayView(t))
+	f.e.Speculation = nil
+	for _, md := range []metadata.MD{
+		metadata.Pairs(endorser.SpeculationIndexMetadataKey, "not-a-number"),
+		metadata.Pairs(endorser.SpeculationIndexMetadataKey, "1", endorser.SpeculationIndexMetadataKey, "2"),
+		metadata.Pairs(endorser.SpeculationIndexMetadataKey, "1"), // no epoch
+		signedHints(specChaincode, "1"),
+	} {
+		resp, err := f.e.ProcessProposal(metadata.NewIncomingContext(context.Background(), md), specProposal(specChaincode))
+		require.NoError(t, err)
+		require.Equal(t, int32(200), resp.GetResponse().GetStatus(), "%v", md)
+	}
+	require.Equal(t, 0, f.views.ViewAtCallCount(), "no overlay is consulted")
+	for _, v := range f.seen {
+		require.Equal(t, "100", v, "the chaincode reads committed state only")
+	}
 }

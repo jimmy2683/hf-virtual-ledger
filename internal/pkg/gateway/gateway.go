@@ -7,6 +7,7 @@ package gateway
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	peerproto "github.com/hyperledger/fabric-protos-go-apiv2/peer"
@@ -34,14 +35,26 @@ type Server struct {
 	ledgerProvider   ledger.Provider
 	getChannelConfig channelConfigGetter
 	shardLog         ShardLog // Virtual Ledger; nil unless SetShardLog is called
+	// reserveConflictRetries bounds the gateway's re-endorsements after a
+	// reservation conflict (Virtual Ledger); see SetReserveConflictRetries
+	reserveConflictRetries int
+	// speculationFallback pauses speculation on a shard for a while after its
+	// endorsement had to be redone without it (Virtual Ledger)
+	speculationFallback fallbackBreaker
 }
 
 type EndorserServerAdapter struct {
 	Server peerproto.EndorserServer
+	// speculative is set when the Virtual Ledger is enabled on this peer; only
+	// then is the request's metadata rewritten with the gateway's own hints
+	speculative atomic.Bool
 }
 
 func (e *EndorserServerAdapter) ProcessProposal(ctx context.Context, req *peerproto.SignedProposal, _ ...grpc.CallOption) (*peerproto.ProposalResponse, error) {
-	return e.Server.ProcessProposal(localEndorserContext(ctx), req)
+	if e.speculative.Load() {
+		ctx = localEndorserContext(ctx)
+	}
+	return e.Server.ProcessProposal(ctx, req)
 }
 
 type CommitFinder interface {
@@ -130,5 +143,7 @@ func newServer(localEndorser peerproto.EndorserClient,
 		logger:           logger,
 		ledgerProvider:   ledgerProvider,
 		getChannelConfig: getChannelConfig,
+
+		reserveConflictRetries: DefaultReserveConflictRetries,
 	}
 }

@@ -130,7 +130,7 @@ func (p *plan) processEndorsement(endorser *endorser, response *peer.ProposalRes
 					}
 				}
 			}
-			p.errorDetails = append(p.errorDetails, errorDetail(endorser.endpointConfig, "ProposalResponsePayloads do not match"))
+			p.errorDetails = append(p.errorDetails, errorDetail(endorser.endpointConfig, payloadMismatchMessage))
 			return false
 		}
 	}

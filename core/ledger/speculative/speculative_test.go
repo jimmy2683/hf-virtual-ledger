@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
+	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,4 +69,40 @@ func TestValueHash(t *testing.T) {
 	hEmpty, err := ValueHash(sha, []byte{})
 	require.NoError(t, err)
 	require.Equal(t, hNil, hEmpty)
+}
+
+func TestSpeculated(t *testing.T) {
+	marker := func(b *rwsetutil.RWSetBuilder) { b.AddToWriteSet(Namespace, MarkerKey, MarkerValue) }
+	tests := map[string]struct {
+		build      func(*rwsetutil.RWSetBuilder)
+		marker     bool
+		speculated bool
+	}{
+		"writes with the marker": {func(b *rwsetutil.RWSetBuilder) {
+			b.AddToWriteSet("cc", "k", []byte("v"))
+			marker(b)
+		}, true, true},
+		"a speculative read only": {func(b *rwsetutil.RWSetBuilder) {
+			b.AddToSpecReadSet("cc", "k", "tx-p", []byte("h"))
+		}, false, true},
+		"committed reads and writes": {func(b *rwsetutil.RWSetBuilder) {
+			b.AddToReadSet("cc", "k", nil)
+			b.AddToWriteSet("cc", "k", []byte("v"))
+		}, false, false},
+		"a speculative read of another namespace": {func(b *rwsetutil.RWSetBuilder) {
+			b.AddToSpecReadSet("other", "k", "tx-p", []byte("h"))
+		}, false, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			b := rwsetutil.NewRWSetBuilder()
+			tt.build(b)
+			sim, err := b.GetTxSimulationResults()
+			require.NoError(t, err)
+			txRWSet, err := rwsetutil.TxRwSetFromProtoMsg(sim.PubSimulationResults)
+			require.NoError(t, err)
+			require.Equal(t, tt.marker, HasMarker(txRWSet))
+			require.Equal(t, tt.speculated, Speculated(txRWSet, "cc"))
+		})
+	}
 }

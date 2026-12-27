@@ -67,7 +67,8 @@ func TestHorizonTruncatesAndCollects(t *testing.T) {
 
 	// tx1 was committed before the horizon and is forgotten; tx2 was dropped at
 	// it and tx3 is pending, so their reservations are carried
-	require.Equal(t, logSize{entries: 2, carried: 2, reserved: 2, pending: 1, lastWrite: 0, samples: 1}, l.size())
+	require.Equal(t, logSize{entries: 2, carried: 2, reserved: 2, pending: 1, lastWrite: 0, samples: 1, bytes: recountRetained(l)}, l.size())
+	require.Equal(t, 2*(int64(len("tx2"))+writesBytes(writes("b"))), l.size().bytes, "tx1 is forgotten; the carried tx2 and tx3 remain")
 	entries, _ := l.entriesFrom(1)
 	require.Equal(t, []string{
 		"4=snapshot:h5,height6,[2=reserve:tx2 3=reserve:tx3]",
@@ -224,6 +225,9 @@ func requireSameViews(t *testing.T, a, b *replicaShard, from, tail uint64, keys 
 			require.Equal(t, okA, okB, "key %s at %d", k, i)
 			require.Equal(t, ea, eb, "key %s at %d", k, i)
 		}
+		// views in use keep what they can see (VL-12): release them, as endorsers do
+		va.Release()
+		vb.Release()
 	}
 }
 
@@ -269,6 +273,8 @@ func TestRestoredReplicaServesTheSameViews(t *testing.T) {
 					now = now.Add(time.Duration(rng.IntN(40)) * time.Second)
 					l.advanceHorizon(now, time.Minute)
 				}
+				// the incremental byte count always equals a recount (VL-04)
+				require.Equal(t, recountRetained(l), l.size().bytes, "retained bytes")
 				// the full replica keeps up after every step
 				entries, _ := l.entriesFrom(full.overlay.AppliedIndex() + 1)
 				require.True(t, len(entries) == 0 || entries[0].GetSnapshot() == nil, "a replica that keeps up never needs a snapshot")

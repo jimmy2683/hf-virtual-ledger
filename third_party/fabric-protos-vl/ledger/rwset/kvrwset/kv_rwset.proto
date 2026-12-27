@@ -32,11 +32,16 @@ message KVRead {
     Version version = 2;
     // Virtual Ledger: set only for a speculative read, i.e. a read of a value
     // written by a transaction that was not yet committed at simulation time.
-    // When spec is set, version is unset.
-    SpecRead spec = 3;
+    // When spec is set, version is unset. It holds a serialized SpecRead. It is
+    // declared as bytes, not as a SpecRead, so that a peer parses its contents
+    // only where the channel enables speculative reads: everywhere else the
+    // field is opaque, as it is to an upstream peer, which skips it as unknown.
+    // The two declarations are the same on the wire.
+    bytes spec = 3;
 }
 
-// SpecRead identifies the uncommitted write a speculative read observed
+// SpecRead identifies the uncommitted write a speculative read observed; it is
+// carried serialized in KVRead.spec
 message SpecRead {
     string producer_tx_id = 1;
     bytes value_hash = 2;

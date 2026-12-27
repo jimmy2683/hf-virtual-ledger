@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -179,6 +180,9 @@ type Network struct {
 	Peers            []*Peer
 	Profiles         []*Profile
 	Templates        *Templates
+	// Hosts maps a node's ID (orderer or peer) to the address of the machine it runs
+	// on; nodes not listed run on 127.0.0.1
+	Hosts map[string]string
 
 	mutex        sync.Locker
 	colorIndex   uint
@@ -1030,7 +1034,7 @@ func (n *Network) UpdateOrgAnchorPeers(o *Orderer, channelName, orgName string, 
 	updatedAnchorPeers := &pb.AnchorPeers{}
 	for _, p := range anchorPeersForOrg {
 		updatedAnchorPeers.AnchorPeers = append(updatedAnchorPeers.AnchorPeers, &pb.AnchorPeer{
-			Host: "127.0.0.1",
+			Host: n.PeerHost(p),
 			Port: int32(n.PeerPort(p, ListenPort)),
 		})
 	}
@@ -1069,7 +1073,7 @@ func (n *Network) discoveredPeerMatcher(p *Peer, chaincodes ...string) types.Gom
 	}
 	return gstruct.MatchAllFields(gstruct.Fields{
 		"MSPID":      Equal(n.Organization(p.Organization).MSPID),
-		"Endpoint":   Equal(fmt.Sprintf("127.0.0.1:%d", n.PeerPort(p, ListenPort))),
+		"Endpoint":   Equal(n.PeerAddress(p, ListenPort)),
 		"Identity":   Equal(string(peerCert)),
 		"Chaincodes": ContainElements(ccs...),
 	})
@@ -1510,7 +1514,7 @@ func (n *Network) DiscoveredPeer(p *Peer, chaincodes ...string) DiscoveredPeer {
 
 	return DiscoveredPeer{
 		MSPID:      n.Organization(p.Organization).MSPID,
-		Endpoint:   fmt.Sprintf("127.0.0.1:%d", n.PeerPort(p, ListenPort)),
+		Endpoint:   n.PeerAddress(p, ListenPort),
 		Identity:   string(peerCert),
 		Chaincodes: chaincodes,
 	}
@@ -1714,8 +1718,22 @@ func OrdererPortNames() []PortName {
 // This assumes that the orderer is listening on 0.0.0.0 or 127.0.0.1 and is
 // available on the loopback address.
 func (n *Network) OrdererAddress(o *Orderer, portName PortName) string {
-	return fmt.Sprintf("127.0.0.1:%d", n.OrdererPort(o, portName))
+	return net.JoinHostPort(n.OrdererHost(o), strconv.Itoa(int(n.OrdererPort(o, portName))))
 }
+
+// NodeHost returns the address of the machine the node with this ID runs on
+func (n *Network) NodeHost(id string) string {
+	if h := n.Hosts[id]; h != "" {
+		return h
+	}
+	return "127.0.0.1"
+}
+
+// OrdererHost returns the address of the machine the orderer runs on
+func (n *Network) OrdererHost(o *Orderer) string { return n.NodeHost(o.ID()) }
+
+// PeerHost returns the address of the machine the peer runs on
+func (n *Network) PeerHost(p *Peer) string { return n.NodeHost(p.ID()) }
 
 // OrdererPort returns the named port reserved for the Orderer instance.
 func (n *Network) OrdererPort(o *Orderer, portName PortName) uint16 {
@@ -1731,7 +1749,7 @@ func (n *Network) OrdererPort(o *Orderer, portName PortName) uint16 {
 // This assumes that the peer is listening on 0.0.0.0 and is available on the
 // loopback address.
 func (n *Network) PeerAddress(p *Peer, portName PortName) string {
-	return fmt.Sprintf("127.0.0.1:%d", n.PeerPort(p, portName))
+	return net.JoinHostPort(n.PeerHost(p), strconv.Itoa(int(n.PeerPort(p, portName))))
 }
 
 // PeerPort returns the named port reserved for the Peer instance.

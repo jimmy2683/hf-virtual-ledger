@@ -19,6 +19,7 @@ import (
 	"time"
 
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
+	mspproto "github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
 	"github.com/hyperledger/fabric/core/ledger/speculative"
@@ -39,6 +40,9 @@ type soakIdentity struct{ msp.Identity }
 func (soakIdentity) Validate() error             { return nil }
 func (soakIdentity) Verify([]byte, []byte) error { return nil }
 
+func (soakIdentity) GetMSPIdentifier() string                        { return "Org1MSP" }
+func (soakIdentity) SatisfiesPrincipal(*mspproto.MSPPrincipal) error { return nil }
+
 type soakDeserializer struct{ msp.IdentityDeserializer }
 
 func (soakDeserializer) DeserializeIdentity([]byte) (msp.Identity, error) {
@@ -49,6 +53,10 @@ type soakDeserializers struct{}
 
 func (soakDeserializers) IdentityDeserializer(string) (msp.IdentityDeserializer, error) {
 	return soakDeserializer{}, nil
+}
+
+func (soakDeserializers) CheckEndorsementPolicy(string, string, []*protoutil.SignedData) error {
+	return nil
 }
 
 // soakBroadcaster commits every broadcast transaction in a block of its own: most
@@ -134,6 +142,7 @@ func TestSoak(t *testing.T) {
 	defer cancel()
 	go seq.Run(ctx, ledgers, 5*time.Millisecond)
 	early, late := NewReplica(ledgers), NewReplica(ledgers)
+	early.Track(testChannel, testShard)
 	go early.Replicate(ctx, &LocalSource{Sequencer: seq}, testChannel, testShard, 5*time.Millisecond)
 
 	keys := make([]string, 200)
@@ -171,6 +180,7 @@ func TestSoak(t *testing.T) {
 		}
 		if !lateStarted && time.Since(start) > duration*2/5 {
 			lateStarted = true
+			late.Track(testChannel, testShard)
 			go late.Replicate(ctx, &LocalSource{Sequencer: seq}, testChannel, testShard, 5*time.Millisecond)
 			runtime.GC()
 			var m runtime.MemStats

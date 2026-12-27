@@ -18,6 +18,8 @@ import (
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-protos-go-apiv2/common"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"github.com/hyperledger/fabric/common/capabilities"
+	"github.com/hyperledger/fabric/common/channelconfig"
 	commonledger "github.com/hyperledger/fabric/common/ledger"
 	"github.com/hyperledger/fabric/common/ledger/blkstorage"
 	"github.com/hyperledger/fabric/common/util"
@@ -488,11 +490,19 @@ func (l *kvLedger) recommitLostBlocks(firstBlockNum uint64, lastBlockNum uint64,
 	logger.Infof("Recommitting lost blocks - firstBlockNum=%d, lastBlockNum=%d, recoverables=%#v", firstBlockNum, lastBlockNum, recoverables)
 	var err error
 	var blockAndPvtdata *ledger.BlockAndPvtData
+	speculativeReads := map[uint64]bool{}
 	for blockNumber := firstBlockNum; blockNumber <= lastBlockNum; blockNumber++ {
 		if blockAndPvtdata, err = l.GetPvtDataAndBlockByNum(blockNumber, nil); err != nil {
 			return err
 		}
 		for _, r := range recoverables {
+			if rc, ok := r.(lostBlockRecommitter); ok {
+				opts := validation.Options{SpeculativeReads: l.speculativeReadsAt(blockAndPvtdata.Block, speculativeReads)}
+				if err := rc.CommitLostBlockWithOptions(blockAndPvtdata, opts); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := r.CommitLostBlock(blockAndPvtdata); err != nil {
 				return err
 			}
@@ -500,6 +510,69 @@ func (l *kvLedger) recommitLostBlocks(firstBlockNum uint64, lastBlockNum uint64,
 	}
 	logger.Infof("Recommitted lost blocks - firstBlockNum=%d, lastBlockNum=%d, recoverables=%#v", firstBlockNum, lastBlockNum, recoverables)
 	return nil
+}
+
+// lostBlockRecommitter is a recoverable that recommits a block with the validation
+// options it was first committed with
+type lostBlockRecommitter interface {
+	CommitLostBlockWithOptions(*ledger.BlockAndPvtData, validation.Options) error
+}
+
+// speculativeReadsAt returns whether the Virtual Ledger speculative-reads
+// capability was in effect for block blockNum, as the committer decided it: from
+// the channel configuration in the most recent config block before it. cache
+// holds the answer per config block, found from block's own metadata, so that a
+// config block is read once however many blocks follow it. If that config block
+// is not in the block
+// store (a ledger bootstrapped from a later snapshot), it returns true, which
+// recommits as this peer did before the capability decided it: that differs from
+// the first commit only on a V1.x channel, and only for a transaction writing the
+// reserved namespace through a system chaincode's unchecked writes.
+func (l *kvLedger) speculativeReadsAt(block *common.Block, cache map[uint64]bool) bool {
+	blockNum := block.GetHeader().GetNumber()
+	configBlockNum, err := protoutil.GetLastConfigIndexFromBlock(block)
+	if err != nil {
+		logger.Warnw("Cannot find the configuration of a recommitted block; applying the Virtual Ledger namespace as with the capability", "block", blockNum, "error", err)
+		return true
+	}
+	if enabled, ok := cache[configBlockNum]; ok {
+		return enabled
+	}
+	configBlock, err := l.blockStore.RetrieveBlockByNumber(configBlockNum)
+	if err != nil {
+		logger.Warnw("Cannot find the configuration of a recommitted block; applying the Virtual Ledger namespace as with the capability", "block", blockNum, "error", err)
+		return true
+	}
+	enabled, err := speculativeReadsIn(configBlock)
+	if err != nil {
+		logger.Warnw("Cannot read the configuration of a recommitted block; applying the Virtual Ledger namespace as with the capability", "block", blockNum, "error", err)
+		return true
+	}
+	cache[configBlock.GetHeader().GetNumber()] = enabled
+	return enabled
+}
+
+// speculativeReadsIn returns whether the channel configuration in configBlock
+// enables the speculative-reads capability
+func speculativeReadsIn(configBlock *common.Block) (bool, error) {
+	env, err := protoutil.ExtractEnvelope(configBlock, 0)
+	if err != nil {
+		return false, err
+	}
+	payload, err := protoutil.UnmarshalPayload(env.GetPayload())
+	if err != nil {
+		return false, err
+	}
+	configEnv := &common.ConfigEnvelope{}
+	if err := proto.Unmarshal(payload.GetData(), configEnv); err != nil {
+		return false, err
+	}
+	value := configEnv.GetConfig().GetChannelGroup().GetGroups()[channelconfig.ApplicationGroupKey].GetValues()[channelconfig.CapabilitiesKey]
+	caps := &common.Capabilities{}
+	if err := proto.Unmarshal(value.GetValue(), caps); err != nil {
+		return false, err
+	}
+	return capabilities.NewApplicationProvider(caps.GetCapabilities()).SpeculativeReads(), nil
 }
 
 // TxIDExists returns true if the specified txID is already present in one of the already committed blocks

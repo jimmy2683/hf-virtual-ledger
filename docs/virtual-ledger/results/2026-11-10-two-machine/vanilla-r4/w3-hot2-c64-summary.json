@@ -1,0 +1,77 @@
+{
+  "workers": [
+    "Org1MSP",
+    "Org2MSP"
+  ],
+  "mode": "closed",
+  "clients": 64,
+  "hot": 2,
+  "durationSeconds": 30,
+  "committed": 49,
+  "goodputPerSecond": 1.6333333333333333,
+  "abortRate": 0.9843798812870977,
+  "attemptsPerCommit": 64.02,
+  "attempts": {
+    "MVCC_READ_CONFLICT": 3150,
+    "VALID": 50,
+    "endorse:Aborted": 1
+  },
+  "late": 1,
+  "gaveUp": 0,
+  "dropped": 0,
+  "ambiguous": 0,
+  "fairness": 0.2552083333333333,
+  "opMs": {
+    "max": 29914.403,
+    "mean": 7218.550326530612,
+    "p50": 4211.484,
+    "p95": 21312.085,
+    "p99": 29914.403
+  },
+  "txMs": {
+    "max": 655.835,
+    "mean": 609.4081836734692,
+    "p50": 612.48,
+    "p95": 652.675,
+    "p99": 655.835
+  },
+  "endorseMs": {
+    "max": 80.981,
+    "mean": 37.49741437500004,
+    "p50": 37.935,
+    "p95": 53.644,
+    "p99": 66.57
+  },
+  "timeline": [
+    1,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    2,
+    1,
+    2,
+    2
+  ]
+}

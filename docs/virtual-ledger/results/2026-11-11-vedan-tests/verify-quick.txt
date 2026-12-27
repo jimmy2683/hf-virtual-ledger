@@ -1,0 +1,24 @@
+== go build ./... (minus core/handlers/endorsement/plugin, a -buildmode=plugin package)
+== compile all test packages (go test -run '^$' ./...)
+all test packages compile
+== go vet (VL packages)
+== go test -race (VL packages; CouchDB tests skipped: no Docker)
+ok  	github.com/hyperledger/fabric/core/ledger/speculative	1.119s
+ok  	github.com/hyperledger/fabric/internal/peer/shardlog	78.379s
+ok  	github.com/hyperledger/fabric/core/endorser	1.545s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway	4.252s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/commit	1.310s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/config	1.030s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/event	1.048s
+ok  	github.com/hyperledger/fabric/internal/pkg/gateway/ledger	1.216s
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20	6.904s
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20/plugindispatcher	1.305s
+ok  	github.com/hyperledger/fabric/core/committer/txvalidator/v20/valinforetriever	1.256s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/validation	2.667s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil	1.506s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger/tests	48.846s
+ok  	github.com/hyperledger/fabric/core/ledger/kvledger	15.473s
+ok  	github.com/hyperledger/fabric/common/capabilities	1.315s
+ok  	github.com/hyperledger/fabric/internal/peer/node	6.797s
+ok  	github.com/hyperledger/fabric/internal/vlload	3.805s
+== quick verify exit: 0

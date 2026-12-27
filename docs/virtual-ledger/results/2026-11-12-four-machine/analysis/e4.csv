@@ -1,0 +1,7 @@
+system,Sequencer candidates,reps,Throughput (tx/s) mean,Throughput (tx/s) sd,Mean commit time (ms) mean,Mean commit time (ms) sd,p99 commit time (ms) mean,p99 commit time (ms) sd,"Mean response time, all (ms) mean","Mean response time, all (ms) sd",Rejects per transaction mean,Rejects per transaction sd,Aborted transactions mean,Aborted transactions sd
+Stock Fabric,0,5,14.08,0.57,2126.8,95.7,21943.9,2100.1,2126.8,95.7,2.214,0.128,0.0,0.0
+VL-1,1,5,42.68,7.2,752.3,143.9,2916.3,2777.2,752.3,143.9,0.124,0.147,0.0,0.0
+VL-3,3,5,43.85,2.54,718.0,41.4,1967.4,446.0,718.0,41.4,0.056,0.013,0.0,0.0
+VL-5,5,5,44.9,2.75,701.4,42.0,1906.8,478.4,701.4,42.0,0.057,0.015,0.0,0.0
+VL-7,7,5,45.23,1.86,690.9,34.0,1697.1,585.6,690.9,34.0,0.06,0.006,0.0,0.0
+VL-9,9,5,45.16,2.72,697.5,42.7,1714.5,404.0,697.5,42.7,0.06,0.012,0.0,0.0

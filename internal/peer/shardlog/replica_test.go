@@ -130,6 +130,7 @@ func TestReplicaViewAtWaits(t *testing.T) {
 func TestReplicateFromLocalSource(t *testing.T) {
 	f := newSequencerFixture(t, SequencerConfig{})
 	r := NewReplica(&stubLedgers{})
+	r.Track(testChannel, testShard)
 	go r.Replicate(t.Context(), &LocalSource{Sequencer: f.seq}, testChannel, testShard, 10*time.Millisecond)
 
 	req, txID := f.reserveRequest(t, pos(f.seq.epoch, 0), "alice", withdraw)
@@ -188,6 +189,8 @@ func TestTwoReplicasOverGRPCAgree(t *testing.T) {
 
 	ctx := t.Context()
 	org1, org2 := NewReplica(&stubLedgers{}), NewReplica(&stubLedgers{})
+	org1.Track(testChannel, testShard)
+	org2.Track(testChannel, testShard)
 	go org1.Replicate(ctx, &RemoteSource{Client: client, Signer: fakeSigner{}}, testChannel, testShard, 10*time.Millisecond)
 	go org2.Replicate(ctx, &RemoteSource{Client: client, Signer: fakeSigner{}}, testChannel, testShard, 10*time.Millisecond)
 
@@ -232,4 +235,24 @@ func TestTwoReplicasOverGRPCAgree(t *testing.T) {
 	v2, err := org2.ViewAt(context.Background(), testChannel, testShard, f.seq.epoch, 2)
 	require.NoError(t, err)
 	requireView(t, v2, "acctA", "70", tx2)
+}
+
+// TestRefusedSubscriptionIsNotSubscribed covers issue VL-28: a gRPC subscription
+// returns before the leader has checked it; the replica reports itself subscribed
+// (and so hands out positions) only once the leader has accepted it, and an idle,
+// accepted subscription counts as subscribed although no entry has arrived
+func TestRefusedSubscriptionIsNotSubscribed(t *testing.T) {
+	f := newSequencerFixture(t, SequencerConfig{})
+	client := startSequencerServer(t, f)
+
+	t.Run("refused", func(t *testing.T) {
+		_, err := (&RemoteSource{Client: client, Signer: fakeSigner{}}).Subscribe(t.Context(), testChannel, "not-a-shard", 0, 1)
+		require.Error(t, err, "the refusal is returned by Subscribe, not at the first Recv")
+	})
+
+	t.Run("accepted and idle", func(t *testing.T) {
+		stream, err := (&RemoteSource{Client: client, Signer: fakeSigner{}}).Subscribe(t.Context(), testChannel, testShard, f.seq.epoch, 1)
+		require.NoError(t, err)
+		require.NotNil(t, stream)
+	})
 }

@@ -11,6 +11,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,10 +22,12 @@ import (
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	mspproto "github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/hyperledger/fabric/internal/peer/shardlog/shardlogpb"
+	"github.com/hyperledger/fabric/internal/pkg/comm"
 	"github.com/hyperledger/fabric/msp"
 	"github.com/hyperledger/fabric/protoutil"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -104,6 +108,7 @@ type memNet struct {
 	mu    sync.Mutex
 	nodes map[uint32]*Election
 	down  map[uint32]bool
+	slow  map[uint32]time.Duration // delays every message to a candidate
 }
 
 type memSender struct {
@@ -115,7 +120,15 @@ type memSender struct {
 func (m *memSender) send(ctx context.Context, to uint32, msg *shardlogpb.LeaseMessage) (*shardlogpb.LeaseResponse, error) {
 	m.net.mu.Lock()
 	e, down := m.net.nodes[to], m.net.down[to] || m.net.down[m.self]
+	delay := m.net.slow[to]
 	m.net.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if e == nil || down {
 		return nil, status.Error(codes.Unavailable, "candidate down")
 	}
@@ -265,11 +278,13 @@ func TestElectionElectsThePreferredCandidates(t *testing.T) {
 		key := shardKey{"ch", shard}
 		want := int(preference(c.candidates, "ch", shard)[0])
 		require.Eventually(t, func() bool { return c.leader(key) == want }, 4*lease, 5*time.Millisecond, "shard %s led by candidate %d", shard, want)
-		// every candidate tells the same leader
+		// every candidate tells the same leader: those whose boot the winner knew
+		// at once, the others from the next renewal on (acceptor boots, VL-13)
 		for i := range 3 {
-			resp, err := c.elections[i].Leader(t.Context(), &shardlogpb.LeaderRequest{Channel: "ch", Shard: shard})
-			require.NoError(t, err)
-			require.Equal(t, uint32(want), resp.GetLease().GetHolder(), "candidate %d's answer for %s", i, shard)
+			require.Eventually(t, func() bool {
+				resp, err := c.elections[i].Leader(t.Context(), &shardlogpb.LeaderRequest{Channel: "ch", Shard: shard})
+				return err == nil && resp.GetLease() != nil && resp.GetLease().GetHolder() == uint32(want)
+			}, 4*lease, 5*time.Millisecond, "candidate %d's answer for %s", i, shard)
 		}
 		// the others refuse with Unavailable
 		for i := range 3 {
@@ -445,11 +460,198 @@ func TestAcceptorRefusesLongLeases(t *testing.T) {
 	a := newAcceptor(now, 0, time.Second)
 	b := &shardlogpb.Ballot{Counter: 1, Candidate: 1}
 	msg := func(phase shardlogpb.LeaseMessage_Phase, ms uint64) *shardlogpb.LeaseMessage {
-		return &shardlogpb.LeaseMessage{Channel: "ch", Shard: "cc", Phase: phase, Ballot: b, Candidate: 1, DurationMs: ms}
+		return &shardlogpb.LeaseMessage{Channel: "ch", Shard: "cc", Phase: phase, Ballot: b, Candidate: 1, DurationMs: ms, AcceptorBoots: map[uint32]uint64{0: a.boot}}
 	}
 	require.True(t, a.handle(now, msg(shardlogpb.LeaseMessage_PREPARE, 0)).GetOk())
 	require.False(t, a.handle(now, msg(shardlogpb.LeaseMessage_PROPOSE, 1001)).GetOk(), "longer than the acceptor's wait")
 	require.True(t, a.handle(now, msg(shardlogpb.LeaseMessage_PROPOSE, 1000)).GetOk())
 	require.Equal(t, uint32(1), a.lease(now, shardKey{"ch", "cc"}).GetHolder())
 	require.Nil(t, a.lease(now.Add(time.Second), shardKey{"ch", "cc"}), "expired")
+}
+
+// TestLeaseCandidatesArePinned is the regression test of issue VL-05: a candidate
+// pinned to its peer's signing certificate cannot be spoken for by another peer
+// of the same organisation, which an MSP and role check alone would allow
+func TestLeaseCandidatesArePinned(t *testing.T) {
+	org := newTestOrg(t) // Org1MSP with peers[0], peers[1] and a client
+	peer0Cert, err := org.peers[0].Serialize()
+	require.NoError(t, err)
+	pinned, err := signerCert(peer0Cert)
+	require.NoError(t, err)
+
+	shards := map[string][]string{"ch": {"cc"}}
+	cs := []Candidate{
+		{Address: "self:7051", MSPID: "Org1MSP"},
+		{Address: "peer0.org1:7051", MSPID: "Org1MSP", SignCert: pinned}, // pinned to peer0
+		{Address: "peer1.org1:7051", MSPID: "Org1MSP"},                   // not pinned
+	}
+	seq, err := NewSequencer(SequencerConfig{Shards: shards, Leased: true}, nopACL{}, soakDeserializers{})
+	require.NoError(t, err)
+	e, err := NewElection(ElectionConfig{Candidates: cs, Self: 0, Shards: shards, LeaseDuration: time.Second}, seq, nil, &stubDeserializers{d: org.msp})
+	require.NoError(t, err)
+	e.acceptor.readyAt = time.Now()
+
+	request := func(signer Signer, from uint32) *shardlogpb.LeaseRequest {
+		msg := &shardlogpb.LeaseMessage{Channel: "ch", Shard: "cc", Ballot: &shardlogpb.Ballot{Counter: uint64(time.Now().UnixNano()), Candidate: from}, Candidate: from}
+		env, err := protoutil.CreateSignedEnvelope(cb.HeaderType_MESSAGE, "ch", signer, msg, 0, 0)
+		require.NoError(t, err)
+		return &shardlogpb.LeaseRequest{Envelope: protoutil.MarshalOrPanic(env)}
+	}
+
+	_, err = e.Lease(t.Context(), request(org.peers[0], 1))
+	require.NoError(t, err, "the pinned peer speaks as its candidate")
+
+	_, err = e.Lease(t.Context(), request(org.peers[1], 1))
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "another peer of the same organisation: %v", err)
+	require.ErrorContains(t, err, "not candidate 1's peer")
+
+	_, err = e.Lease(t.Context(), request(org.peers[1], 2))
+	require.NoError(t, err, "an unpinned candidate keeps the MSP and role check only")
+
+	_, err = e.Lease(t.Context(), request(org.client, 2))
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "a client is never a candidate")
+}
+
+// TestStartElectionLoadsPinnedCandidates checks the configuration side of VL-05
+func TestStartElectionLoadsPinnedCandidates(t *testing.T) {
+	org := newTestOrg(t)
+	dir := t.TempDir()
+	certFile := func(name string, id msp.SigningIdentity) string {
+		sid := &mspproto.SerializedIdentity{}
+		b, err := id.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, proto.Unmarshal(b, sid))
+		f := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(f, sid.GetIdBytes(), 0o600))
+		return f
+	}
+	peer0, peer1 := certFile("peer0.pem", org.peers[0]), certFile("peer1.pem", org.peers[1])
+	notACert := filepath.Join(dir, "junk.pem")
+	require.NoError(t, os.WriteFile(notACert, []byte("not a certificate"), 0o600))
+
+	start := func(selfCert string) (*router, error) {
+		conf := Config{
+			Shards:      map[string][]string{"ch": {"cc"}},
+			SelfAddress: "peer0.org1:7051",
+			Candidates: []CandidateConfig{
+				{Address: "peer0.org1:7051", MSPID: "Org1MSP", SignCertFile: selfCert},
+				{Address: "peer1.org1:7051", MSPID: "Org1MSP", SignCertFile: peer1},
+				{Address: "peer2.org1:7051", MSPID: "Org1MSP"},
+			},
+			LeaseDuration: time.Second,
+		}
+		startSequencer := func(bool, bool) (*Sequencer, error) {
+			return NewSequencer(SequencerConfig{Shards: conf.Shards, Leased: true}, nopACL{}, soakDeserializers{})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		return startElection(ctx, conf, grpc.NewServer(), &stubPeerResources{deserializers: &stubDeserializers{d: org.msp}}, org.peers[0], comm.SecureOptions{}, startSequencer)
+	}
+
+	r, err := start(peer0)
+	require.NoError(t, err)
+	require.NotEmpty(t, r.candidates[0].SignCert)
+	require.NotEmpty(t, r.candidates[1].SignCert)
+	require.Empty(t, r.candidates[2].SignCert, "an unpinned candidate")
+
+	_, err = start(peer1)
+	require.ErrorContains(t, err, "peer.shardLog.candidates[0].signCertFile is not this peer's signing certificate")
+	_, err = start(notACert)
+	require.ErrorContains(t, err, "peer.shardLog.candidates[0].signCertFile holds no PEM certificate")
+	_, err = start(filepath.Join(dir, "missing.pem"))
+	require.ErrorContains(t, err, "reading peer.shardLog.candidates[0].signCertFile")
+}
+
+// TestReplayedProposeAfterRestartIsRefused is the regression test of issue VL-13:
+// a PROPOSE recorded before an acceptor restarted, replayed once the acceptor's
+// start-up wait is over (and still inside the clock-skew window), used to grant
+// a lease that nobody holds, blocking elections for a lease duration
+func TestReplayedProposeAfterRestartIsRefused(t *testing.T) {
+	key := shardKey{"ch", "cc"}
+	now := time.Unix(1000, 0)
+	lease := time.Second
+	before := newAcceptor(now, 0, lease)
+
+	// candidate 1 wins a lease at the acceptor (candidate 0) the normal way
+	p := newProposer(key, 1, 3, lease)
+	prepare := p.begin()
+	require.Nil(t, p.onReply(now, 0, prepare, before.handle(now, prepare)))
+	propose := p.onReply(now, 2, prepare, &shardlogpb.LeaseResponse{Ok: true, Promised: prepare.GetBallot(), Boot: 77})
+	require.NotNil(t, propose, "a majority promised")
+	require.Equal(t, before.boot, propose.GetAcceptorBoots()[0], "the proposal names the acceptor's boot")
+	require.True(t, before.handle(now, propose).GetOk())
+
+	// the acceptor restarts; after its wait an attacker replays the old PROPOSE
+	restarted := newAcceptor(now.Add(time.Hour), lease, lease)
+	later := now.Add(time.Hour + 2*lease)
+	require.NotEqual(t, before.boot, restarted.boot)
+	resp := restarted.handle(later, propose)
+	require.False(t, resp.GetOk(), "the replayed proposal names an old boot")
+	require.Nil(t, restarted.lease(later, key), "no phantom lease")
+	require.Equal(t, restarted.boot, resp.GetBoot(), "the refusal tells the current boot")
+
+	// a fresh proposal, which names the current boot, is accepted
+	p.onReply(later, 0, propose, resp)
+	fresh := p.begin()
+	require.Nil(t, p.onReply(later, 0, fresh, restarted.handle(later, fresh)))
+	again := p.onReply(later, 2, fresh, &shardlogpb.LeaseResponse{Ok: true, Promised: fresh.GetBallot(), Boot: 77})
+	require.NotNil(t, again)
+	require.True(t, restarted.handle(later, again).GetOk())
+	require.Equal(t, uint32(1), restarted.lease(later, key).GetHolder())
+}
+
+// TestSlowAcceptorLearnsTheLease covers a liveness gap found while verifying
+// VL-13: an acceptor whose replies always arrive after the majority's must still
+// be named, by its boot, in later proposals, or it never accepts a lease
+func TestSlowAcceptorLearnsTheLease(t *testing.T) {
+	shards := map[string][]string{"ch": {"cc0", "cc1", "cc2", "cc3", "cc4", "cc5"}}
+	lease := time.Second
+	c := newTestCluster(t, 3, shards, lease)
+	c.net.mu.Lock()
+	c.net.slow = map[uint32]time.Duration{2: 40 * time.Millisecond} // well inside a round's 200 ms
+	c.net.mu.Unlock()
+	checked := 0
+	for _, shard := range shards["ch"] {
+		key := shardKey{"ch", shard}
+		if int(preference(c.candidates, "ch", shard)[0]) == 2 {
+			continue // led by the slow candidate itself
+		}
+		require.Eventually(t, func() bool { return c.leader(key) >= 0 && c.leader(key) != 2 }, 4*lease, 5*time.Millisecond)
+		leader := uint32(c.leader(key))
+		require.Eventually(t, func() bool {
+			l := c.elections[2].acceptor.lease(time.Now(), key)
+			return l != nil && l.GetHolder() == leader
+		}, 4*lease, 5*time.Millisecond, "the slow acceptor accepts %s's lease from a renewal on", shard)
+		checked++
+	}
+	require.Positive(t, checked)
+}
+
+// Lease messages are verified (parsed, identity deserialized, signature checked)
+// at most a bounded number at a time, apart from the sequencer's own bound; a
+// message beyond it is refused before any of that work
+func TestElectionBoundsLeaseVerifications(t *testing.T) {
+	cs := testCandidates(3)
+	shards := map[string][]string{"ch": {"cc"}}
+	seq, err := NewSequencer(SequencerConfig{Shards: shards, Leased: true}, nopACL{}, soakDeserializers{})
+	require.NoError(t, err)
+	e, err := NewElection(ElectionConfig{Candidates: cs, Self: 0, Shards: shards, LeaseDuration: time.Second}, seq, nil, testIdentities{})
+	require.NoError(t, err)
+	require.Equal(t, 64, cap(e.admission.requests), "at least 64")
+
+	var releases []func()
+	for range cap(e.admission.requests) {
+		release, err := e.admission.request()
+		require.NoError(t, err)
+		releases = append(releases, release)
+	}
+	_, err = e.Lease(context.Background(), &shardlogpb.LeaseRequest{Envelope: []byte("not even an envelope")})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "refused before parsing")
+	for _, release := range releases {
+		release()
+	}
+	_, err = e.Lease(context.Background(), &shardlogpb.LeaseRequest{Envelope: []byte("not even an envelope")})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "verified once there is room")
+	_, err = seq.admission.request()
+	require.NoError(t, err, "the sequencer's own bound is separate")
 }

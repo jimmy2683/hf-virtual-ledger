@@ -1,0 +1,9 @@
+host: vedan.iith.ac.in, 2 x Intel Xeon E5-2690 v4 (2 x 14 cores, 56 threads), 188 GiB; Linux 5.15.0-191-generic; go1.27.0 linux/amd64
+started: 2026-11-11T16:09:03+05:30
+code: the laptop working tree (COMMIT 5f16a1f plus the uncommitted changes of auditlog Entries 24-43 and the Raft mode
+of the sequencer, phase 7), copied with rsync to workspace/hf-raft.
+layout: as the main campaign of 2026-11-11: three repetitions at the same time, one process each, on separate cores
+of socket 0: r1 on CPUs 0-3,28-31 (ports from 30000), r2 on 4-7,32-35 (31000), r3 on 8-11,36-39 (32000); ledgers,
+raft write-ahead logs and temporary files in /dev/shm (tmpfs: fsync is cheap here, unlike on a disk).
+experiments: 14 (experiment 1's points), 15 (experiment 6's workloads), 16 (failover), 17 (delay), each with
+stock Fabric, the lease mode and the Raft mode (raft tick 100 ms, election after 10 ticks; lease 5 s).

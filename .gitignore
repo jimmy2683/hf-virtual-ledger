@@ -25,3 +25,11 @@ TESTS*.xml
 .tox/
 .vagrant/
 .vscode
+
+# Virtual Ledger campaigns: raw run logs, test transcripts and built binaries stay on the machine that ran them
+# (results/*/ keeps every result file, analysis, small log and graph)
+docs/virtual-ledger/results/**/*.test
+docs/virtual-ledger/results/**/network.log.gz
+docs/virtual-ledger/results/**/integration-speculative.txt
+docs/virtual-ledger/results/**/full.txt
+scripts/__pycache__/

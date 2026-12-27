@@ -94,6 +94,7 @@ func (u *publicAndHashUpdates) applyWriteSet(
 	txHeight *version.Height,
 	db *privacyenabledstate.DB,
 	containsPostOrderWrites bool,
+	speculativeReads bool,
 ) error {
 	u.publicUpdates.ContainsPostOrderWrites =
 		u.publicUpdates.ContainsPostOrderWrites || containsPostOrderWrites
@@ -105,11 +106,14 @@ func (u *publicAndHashUpdates) applyWriteSet(
 	for compositeKey, keyops := range txops {
 		if compositeKey.coll == "" {
 			ns, key := compositeKey.ns, compositeKey.key
-			if speculative.IsReservedNamespace(ns) {
-				// Only the ledger writes the reserved namespace (applyLastWriterRecords).
-				// A transaction's own writes to it (the marker) are never applied. Such
-				// writes cannot be valid on a channel without the speculative-reads
-				// capability, because no chaincode is defined for the namespace.
+			if speculativeReads && speculative.IsReservedNamespace(ns) {
+				// Where the speculative-reads capability is in effect, only the ledger
+				// writes the reserved namespace (applyLastWriterRecords): a
+				// transaction's own writes to it (the marker) are never applied.
+				// Elsewhere the namespace is an ordinary one, as on an upstream peer:
+				// on a V2 channel no chaincode is defined for it, so no transaction
+				// writing it is valid, but a V1.x channel validates a system
+				// chaincode's writes to other namespaces against no policy of theirs.
 				continue
 			}
 			if keyops.isDelete() {
@@ -142,8 +146,10 @@ func carriesSpeculativeMarker(txRWSet *rwsetutil.TxRwSet) bool {
 
 // applyLastWriterRecords records txID as the last writer of every public key that a
 // valid, marker-carrying transaction wrote (value or metadata), at the transaction's
-// height. The records depend only on block content, so live commit and recovery
-// (which does not run MVCC validation) produce the same state.
+// height. It runs only when the block's channel configuration enables the
+// speculative-reads capability; recovery (which does not run MVCC validation)
+// passes the same flag, read from the config block in effect, so live commit and
+// recovery produce the same state.
 func (u *publicAndHashUpdates) applyLastWriterRecords(txRWSet *rwsetutil.TxRwSet, txID string, txHeight *version.Height) {
 	for _, nsRWSet := range txRWSet.NsRwSets {
 		ns := nsRWSet.NameSpace

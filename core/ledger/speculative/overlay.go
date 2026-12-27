@@ -31,12 +31,16 @@ type Entry struct {
 	Producer string
 }
 
-// View is the overlay of one shard as of one log index. It is immutable.
+// View is the overlay of one shard as of one log index. It is immutable until
+// released: what it can see is kept even when a horizon passes its index.
 type View interface {
 	// Index returns the log index the view was taken at
 	Index() uint64
 	// Get returns the overlay entry for a key, if any
 	Get(namespace, key string) (Entry, bool)
+	// Release ends the view's use, letting the overlay forget what only it could
+	// see; it may be called more than once
+	Release()
 }
 
 type nsKey struct {
@@ -63,6 +67,9 @@ type Overlay struct {
 	resolved map[string]uint64  // producer -> index of the entry that dropped or committed it
 	heights  []requiredHeight   // in index order, with non-decreasing heights
 	horizon  uint64             // views below it are refused; what only they could see is forgotten
+	active   map[uint64]int     // index -> views at it taken and not yet released
+	// collections counts the scans of resolved producers (for tests)
+	collections int
 }
 
 // requiredHeight is the ledger height that views at index or later need
@@ -77,6 +84,7 @@ func NewOverlay() *Overlay {
 		versions: make(map[nsKey][]overlayVersion),
 		writes:   make(map[string][]nsKey),
 		resolved: make(map[string]uint64),
+		active:   make(map[uint64]int),
 	}
 }
 
@@ -174,10 +182,19 @@ func (o *Overlay) ApplyHorizon(index, horizon uint64) error {
 	return nil
 }
 
-// collectLocked forgets what no view at or after the horizon can see
+// collectLocked forgets what no view at or after the horizon, and no view still
+// in use, can see. A producer resolved at index at is hidden from views at or
+// after at, so it may go once at is at most the lowest index in use.
 func (o *Overlay) collectLocked() {
+	o.collections++
+	lowestActive, anyActive := uint64(0), false
+	for index := range o.active {
+		if !anyActive || index < lowestActive {
+			lowestActive, anyActive = index, true
+		}
+	}
 	for producer, at := range o.resolved {
-		if at >= o.horizon {
+		if at >= o.horizon || (anyActive && at > lowestActive) {
 			continue
 		}
 		for _, k := range o.writes[producer] {
@@ -203,6 +220,8 @@ func (o *Overlay) collectLocked() {
 // Size describes how much an overlay holds
 type Size struct {
 	Keys, Versions, Producers, Resolved, Heights int
+	// Views is the number of views taken at a non-zero index and not released
+	Views int
 }
 
 // Size returns how much the overlay holds
@@ -210,6 +229,9 @@ func (o *Overlay) Size() Size {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	s := Size{Keys: len(o.versions), Producers: len(o.writes), Resolved: len(o.resolved), Heights: len(o.heights)}
+	for _, n := range o.active {
+		s.Views += n
+	}
 	for _, versions := range o.versions {
 		s.Versions += len(versions)
 	}
@@ -301,22 +323,51 @@ func (o *Overlay) WaitFor(ctx context.Context, index uint64) error {
 	}
 }
 
-// ViewAt returns the view as of index, which must already be applied
+// ViewAt returns the view as of index, which must already be applied. The view
+// keeps what it can see until it is released.
 func (o *Overlay) ViewAt(index uint64) (View, error) {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
+	// the write lock makes the horizon check and the registration one step, so
+	// that no collection can run between them
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if index > o.applied {
 		return nil, errors.Errorf("overlay index %d not applied (applied %d)", index, o.applied)
 	}
 	if index != 0 && index < o.horizon {
 		return nil, errors.Errorf("overlay index %d is below the horizon %d", index, o.horizon)
 	}
+	if index != 0 {
+		// index 0 sees nothing, so nothing needs keeping for it
+		o.active[index]++
+	}
 	return &overlayView{overlay: o, index: index}, nil
 }
 
 type overlayView struct {
-	overlay *Overlay
-	index   uint64
+	overlay  *Overlay
+	index    uint64
+	released sync.Once
+}
+
+func (v *overlayView) Release() {
+	if v.index == 0 {
+		return
+	}
+	v.released.Do(func() {
+		o := v.overlay
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.active[v.index]--; o.active[v.index] <= 0 {
+			delete(o.active, v.index)
+			// what was kept for this view may now go. A view kept only producers
+			// resolved after its index and before the horizon, so a view at or
+			// above the horizon (most views: the horizon trails the log) kept
+			// nothing, and its release needs no scan of every resolved producer.
+			if v.index < o.horizon {
+				o.collectLocked()
+			}
+		}
+	})
 }
 
 func (v *overlayView) Index() uint64 {

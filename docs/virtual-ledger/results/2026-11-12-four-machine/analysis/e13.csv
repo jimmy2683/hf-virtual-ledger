@@ -1,0 +1,7 @@
+system,hot,clients,reps,goodput mean,goodput sd,abort rate mean
+Fixed sequencer,16,64,5,95.23,4.24,0.777
+Fixed sequencer,2,64,5,45.27,2.18,0.954
+Fixed sequencer,4096,256,5,304.69,66.83,0.265
+Fixed sequencer,2,256,5,8.68,0.41,0.995
+Fixed sequencer,4096,512,5,277.49,54.57,0.705
+Fixed sequencer,2,512,5,5.37,0.18,0.997

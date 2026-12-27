@@ -332,10 +332,27 @@ func NewKVRead(key string, version *version.Height) *kvrwset.KVRead {
 // NewSpecKVRead helps constructing a speculative (Virtual Ledger) kvrwset.KVRead, which carries
 // the producer of the value read and the value's hash instead of a version
 func NewSpecKVRead(key string, producerTxID string, valueHash []byte) *kvrwset.KVRead {
-	return &kvrwset.KVRead{
-		Key:  key,
-		Spec: &kvrwset.SpecRead{ProducerTxId: producerTxID, ValueHash: valueHash},
+	spec, err := proto.MarshalOptions{Deterministic: true}.Marshal(&kvrwset.SpecRead{ProducerTxId: producerTxID, ValueHash: valueHash})
+	if err != nil {
+		// a SpecRead of a string and bytes always marshals
+		panic(err)
 	}
+	return &kvrwset.KVRead{Key: key, Spec: spec}
+}
+
+// SpecReadOf decodes the speculative-read field of a read (Virtual Ledger). It
+// returns nil and no error for a committed read, and an error when the field is
+// set but is not a valid SpecRead. Callers decode the field only where speculative
+// reads are in effect; elsewhere it stays opaque, as on an upstream peer.
+func SpecReadOf(r *kvrwset.KVRead) (*kvrwset.SpecRead, error) {
+	if len(r.GetSpec()) == 0 {
+		return nil, nil
+	}
+	spec := &kvrwset.SpecRead{}
+	if err := proto.Unmarshal(r.GetSpec(), spec); err != nil {
+		return nil, err
+	}
+	return spec, nil
 }
 
 // NewVersion helps converting proto message kvrwset.Version to version.Height
